@@ -5,7 +5,8 @@ import { Chess, type Square } from "chess.js";
 import type { Api } from "chessground/api";
 import type { Key } from "chessground/types";
 import type { DrawShape } from "chessground/draw";
-import type { BoardArrow, BoardCircle, PlayerColor } from "@/types/chess";
+import type { BoardArrow, BoardCircle, MoveClassification, PlayerColor } from "@/types/chess";
+import { CLASSIFICATION_META } from "@/lib/chess/classifier";
 import { START_FEN } from "@/lib/chess/fen";
 
 interface InteractiveBoardProps {
@@ -16,9 +17,24 @@ interface InteractiveBoardProps {
   lastMove?: [string, string];
   arrows?: BoardArrow[];
   circles?: BoardCircle[];
+  moveBadge?: { square: string; classification: MoveClassification } | null;
   onMove?: (move: { from: string; to: string; promotion?: string; san: string; uci: string; fenAfter: string }) => void;
   onDrawChange?: (arrows: BoardArrow[], circles: BoardCircle[]) => void;
   maxWidthClass?: string;
+}
+
+function getSquareOverlayPos(square: string, orientation: PlayerColor): { leftPct: number; topPct: number } | null {
+  if (!square || square.length < 2) return null;
+  const fileIdx = "abcdefgh".indexOf(square[0].toLowerCase());
+  const rankNum = Number(square[1]);
+  if (fileIdx < 0 || rankNum < 1 || rankNum > 8) return null;
+
+  const col = orientation === "white" ? fileIdx : 7 - fileIdx;
+  const row = orientation === "white" ? 8 - rankNum : rankNum - 1;
+  return {
+    leftPct: (col + 1) * 12.5,
+    topPct: row * 12.5,
+  };
 }
 
 function computeLegalDests(fen: string): {
@@ -58,6 +74,7 @@ export function InteractiveBoard({
   lastMove,
   arrows = [],
   circles = [],
+  moveBadge = null,
   onMove,
   onDrawChange,
   maxWidthClass = "max-w-[540px]",
@@ -232,6 +249,11 @@ export function InteractiveBoard({
     });
   }, [fen, orientation, interactive, allowedColor, lastMove, boardState, drawShapes, onDrawChange]);
 
+  const badgePos = useMemo(
+    () => (moveBadge ? getSquareOverlayPos(moveBadge.square, orientation) : null),
+    [moveBadge, orientation]
+  );
+
   return (
     <div className={`relative w-full aspect-square ${maxWidthClass} mx-auto select-none`}>
       <div
@@ -239,6 +261,23 @@ export function InteractiveBoard({
         className="w-full h-full rounded-lg overflow-hidden shadow-lg border"
         style={{ borderColor: "var(--border)" }}
       />
+      {moveBadge && badgePos && (
+        <div
+          className="pointer-events-none absolute z-10 flex items-center justify-center rounded-full shadow-lg border border-slate-950/60 font-bold text-slate-950"
+          style={{
+            width: "clamp(20px, 5.2%, 28px)",
+            height: "clamp(20px, 5.2%, 28px)",
+            left: `${badgePos.leftPct}%`,
+            top: `${badgePos.topPct}%`,
+            transform: "translate(-78%, -15%)",
+            backgroundColor: CLASSIFICATION_META[moveBadge.classification].hex,
+            fontSize: "clamp(10px, 2.2cqw, 12px)",
+          }}
+          title={`${CLASSIFICATION_META[moveBadge.classification].label} (${CLASSIFICATION_META[moveBadge.classification].symbol})`}
+        >
+          {CLASSIFICATION_META[moveBadge.classification].symbol}
+        </div>
+      )}
       {pendingPromo && (
         <div className="absolute inset-0 z-20 bg-black/55 backdrop-blur-[2px] flex items-center justify-center rounded-lg">
           <div

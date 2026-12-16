@@ -70,7 +70,7 @@ export function StaticBoardSvg({
             y={y}
             width={sq}
             height={sq}
-            fill={isLight ? "#f0d9b5" : "#b58863"}
+            fill={isLight ? "var(--board-light, #f0d9b5)" : "var(--board-dark, #b58863)"}
           />
           {piece && PIECE_UNICODE[piece] && (
             <text

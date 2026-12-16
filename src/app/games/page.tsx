@@ -1,25 +1,32 @@
 "use client";
 
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Chess } from "chess.js";
 import {
   Activity,
   BookmarkPlus,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ChevronsLeft,
   ChevronsRight,
   Cpu,
   ExternalLink,
+  Eye,
   FileText,
   FlipVertical2,
   GitBranch,
+  HelpCircle,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
+  Target,
   Upload,
 } from "lucide-react";
 import type {
@@ -32,31 +39,57 @@ import type {
 import { db, ensureSeeded } from "@/lib/storage/db";
 import { syncChessComGames } from "@/lib/storage/sync";
 import { analyzeGameWithStockfish, stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
-import { formatEvalLabel } from "@/lib/chess/classifier";
+import {
+  CLASSIFICATION_META,
+  CLASSIFICATION_ORDER,
+  classifyMove,
+  formatEvalLabel,
+} from "@/lib/chess/classifier";
 import { diffGameWithRepertoire } from "@/lib/chess/openingGraph";
-import { analyzePhaseAndClock, buildPersonalTreeAtFen, detectOpeningLeaks } from "@/lib/chess/patternMiner";
-import { formatClock, formatEcoSlug, parseGamePgn } from "@/lib/chess/pgn";
-import { START_FEN } from "@/lib/chess/fen";
+import {
+  analyzePhaseAndClock,
+  buildPersonalTreeAtFen,
+  detectOpeningLeaks,
+  isThrownWin,
+} from "@/lib/chess/patternMiner";
+import { formatClock, formatEcoSlug, parseGamePgn, uciToMoveObj } from "@/lib/chess/pgn";
+import { getCapturedPieces, START_FEN } from "@/lib/chess/fen";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { EvalBar } from "@/components/chess/EvalBar";
 import { EvalGraph } from "@/components/chess/EvalGraph";
 import { QuickSavePrepModal } from "@/components/chess/QuickSavePrepModal";
+import { useChessAi } from "@/components/ai/ChessAiProvider";
 
-const CLASS_STYLES: Record<MoveClassification, { badge: string; label: string }> = {
-  brilliant: { badge: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40", label: "!!" },
-  best: { badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40", label: "★" },
-  good: { badge: "bg-emerald-500/10 text-emerald-200 border-emerald-500/20", label: "✓" },
-  book: { badge: "bg-sky-500/15 text-sky-300 border-sky-500/30", label: "Book" },
-  inaccuracy: { badge: "bg-amber-500/20 text-amber-300 border-amber-500/40", label: "?!" },
-  mistake: { badge: "bg-orange-500/20 text-orange-300 border-orange-500/40", label: "?" },
-  blunder: { badge: "bg-rose-500/20 text-rose-300 border-rose-500/40", label: "??" },
+const PIECE_UNICODE: Record<string, string> = {
+  q: "♛",
+  r: "♜",
+  b: "♝",
+  n: "♞",
+  p: "♟",
 };
+
+function CapturedRow({ pieces, adv }: { pieces: string[]; adv: number }) {
+  if (pieces.length === 0 && adv === 0) return null;
+  return (
+    <span className="inline-flex items-center gap-0.5 text-[11px] opacity-80 ml-1.5">
+      {pieces.slice(0, 8).map((p, idx) => (
+        <span key={idx}>{PIECE_UNICODE[p] || p}</span>
+      ))}
+      {pieces.length > 8 && <span>+{pieces.length - 8}</span>}
+      {adv > 0 && <span className="font-mono font-semibold text-emerald-400 ml-0.5">+{adv}</span>}
+    </span>
+  );
+}
 
 function GamesContent() {
   const searchParams = useSearchParams();
   const initialTab = searchParams.get("tab") || "library";
   const initialGameId = searchParams.get("game") || "";
   const initialPly = Number(searchParams.get("ply") || "0");
+  const initialFilter = searchParams.get("filter") || "all";
+  const paramUser = searchParams.get("user")?.trim().toLowerCase() || "";
+
+  const { setContextState, registerJumpHandler, askAi } = useChessAi();
 
   const [tab, setTab] = useState<"library" | "tree" | "patterns" | "paste">(
     initialTab === "tree" || initialTab === "patterns" || initialTab === "paste" ? initialTab : "library"
@@ -73,15 +106,29 @@ function GamesContent() {
   const [colorFilter, setColorFilter] = useState<"all" | PlayerColor>("all");
   const [tcFilter, setTcFilter] = useState("all");
   const [resultFilter, setResultFilter] = useState("all");
+  const [smartFilter, setSmartFilter] = useState<"all" | "thrown" | "quick-losses" | "unreviewed">(
+    initialFilter === "thrown" || initialFilter === "quick-losses" || initialFilter === "unreviewed"
+      ? initialFilter
+      : "all"
+  );
 
   // Analysis & Engine
   const [analyzingGame, setAnalyzingGame] = useState(false);
+  const [analyzingDepthLabel, setAnalyzingDepthLabel] = useState("Depth 14");
   const [analyzeProgress, setAnalyzeProgress] = useState({ done: 0, total: 0 });
   const [batchProgress, setBatchProgress] = useState<string | null>(null);
   const [liveEngineEnabled, setLiveEngineEnabled] = useState(false);
   const [liveEval, setLiveEval] = useState<PositionEvalResult | null>(null);
   const [toast, setToast] = useState("");
   const analyzeAbortRef = useRef<AbortController | null>(null);
+
+  // Interactive Review Modes: Retry Blunder, Show Best PV, What-If Sandbox, Explain Deeper, Report Card
+  const [retryMode, setRetryMode] = useState(false);
+  const [retryFeedback, setRetryFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [showBestStep, setShowBestStep] = useState<number | null>(null); // null = off, 0 = fenBefore+arrow, >=1 = static PV preview
+  const [sandboxMoves, setSandboxMoves] = useState<string[]>([]);
+  const [deeperOpen, setDeeperOpen] = useState(false);
+  const [reportOpen, setReportOpen] = useState(true);
 
   // Quick Save Prep modal
   const [quickSaveOpen, setQuickSaveOpen] = useState(false);
@@ -94,56 +141,80 @@ function GamesContent() {
   const [pastedPgn, setPastedPgn] = useState("");
   const [pasteColor, setPasteColor] = useState<PlayerColor>("white");
 
-  const loadData = useCallback(async () => {
-    await ensureSeeded();
-    const s = await db.settings.get("singleton");
-    const u = (s?.chessComUsername || "ssaabbbbii").toLowerCase();
-    setUsername(u);
+  const resetInteractiveModes = useCallback(() => {
+    setRetryMode(false);
+    setRetryFeedback(null);
+    setShowBestStep(null);
+    setSandboxMoves([]);
+    setDeeperOpen(false);
+  }, []);
 
-    const [loadedGames, nodes] = await Promise.all([
-      db.games.where("username").equals(u).reverse().sortBy("endTime"),
-      db.nodes.toArray(),
-    ]);
-
-    setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
-    setGames(loadedGames);
-
-    if (loadedGames.length === 0) {
-      await syncChessComGames({ username: u, mode: "recent", recentMonthCount: 2 }).catch(() => {});
-      const fresh = await db.games.where("username").equals(u).reverse().sortBy("endTime");
-      setGames(fresh);
-      if (fresh[0]) {
-        setSelectedGame((prev) => prev || fresh[0]);
-        setOrientation(fresh[0].userColor);
+  const loadData = useCallback(
+    async (explicitUser?: string) => {
+      await ensureSeeded();
+      const s = await db.settings.get("singleton");
+      const u = (explicitUser || paramUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
+      if (paramUser && s?.chessComUsername !== paramUser) {
+        await db.settings.update("singleton", { chessComUsername: paramUser });
       }
-      return;
-    }
+      setUsername(u);
 
-    if (initialGameId) {
-      const target = loadedGames.find((g) => g.id === initialGameId);
-      if (target) {
-        setSelectedGame(target);
-        setOrientation(target.userColor);
-        setCurrentPly(Math.min(initialPly || 0, target.movesSan.length));
+      const [loadedGames, nodes] = await Promise.all([
+        db.games.where("username").equals(u).reverse().sortBy("endTime"),
+        db.nodes.toArray(),
+      ]);
+
+      setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
+      setGames(loadedGames);
+
+      if (loadedGames.length === 0) {
+        await syncChessComGames({ username: u, mode: "recent", recentMonthCount: 2 }).catch(() => {});
+        const fresh = await db.games.where("username").equals(u).reverse().sortBy("endTime");
+        setGames(fresh);
+        if (fresh[0]) {
+          setSelectedGame(fresh[0]);
+          setOrientation(fresh[0].userColor);
+        }
         return;
       }
-    }
 
-    setSelectedGame((prev) => {
-      if (prev) {
-        return loadedGames.find((g) => g.id === prev.id) || prev;
+      if (initialGameId) {
+        const target = loadedGames.find((g) => g.id === initialGameId);
+        if (target) {
+          setSelectedGame(target);
+          setOrientation(target.userColor);
+          setCurrentPly(Math.min(initialPly || 0, target.movesSan.length));
+          return;
+        }
       }
-      if (loadedGames[0]) {
-        setOrientation(loadedGames[0].userColor);
-        return loadedGames[0];
-      }
-      return null;
-    });
-  }, [initialGameId, initialPly]);
+
+      setSelectedGame((prev) => {
+        if (prev && prev.username === u) {
+          return loadedGames.find((g) => g.id === prev.id) || prev;
+        }
+        if (loadedGames[0]) {
+          setOrientation(loadedGames[0].userColor);
+          return loadedGames[0];
+        }
+        return null;
+      });
+    },
+    [initialGameId, initialPly, paramUser]
+  );
 
   useEffect(() => {
     loadData();
-    return () => analyzeAbortRef.current?.abort();
+    const onUserChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ username?: string }>).detail;
+      if (detail?.username) {
+        loadData(detail.username);
+      }
+    };
+    window.addEventListener("chess-os-user-changed", onUserChanged);
+    return () => {
+      window.removeEventListener("chess-os-user-changed", onUserChanged);
+      analyzeAbortRef.current?.abort();
+    };
   }, [loadData]);
 
   // Filtered library
@@ -153,40 +224,103 @@ function GamesContent() {
       if (colorFilter !== "all" && g.userColor !== colorFilter) return false;
       if (tcFilter !== "all" && g.timeClass !== tcFilter) return false;
       if (resultFilter !== "all" && g.result !== resultFilter) return false;
+      if (smartFilter === "thrown" && !isThrownWin(g, 300)) return false;
+      if (smartFilter === "quick-losses" && !(g.result === "loss" && g.movesSan.length <= 40)) return false;
+      if (smartFilter === "unreviewed" && g.analyzed) return false;
       if (q) {
         const hay = `${g.opponentName} ${g.ecoName} ${g.openingMovesKey}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [games, query, colorFilter, tcFilter, resultFilter]);
-
-  // Current FEN & move list state for selected game
-  const boardSnapshot = useMemo(() => {
-    if (!selectedGame) {
-      return { fen: START_FEN, lastMove: undefined as [string, string] | undefined, plies: [] as string[] };
-    }
-    const chess = new Chess();
-    let lastMove: [string, string] | undefined;
-    const limit = Math.min(currentPly, selectedGame.movesSan.length);
-    for (let i = 0; i < limit; i++) {
-      const mv = chess.move(selectedGame.movesSan[i]);
-      if (!mv) break;
-      if (i === limit - 1) lastMove = [mv.from, mv.to];
-    }
-    return {
-      fen: chess.fen(),
-      lastMove,
-      plies: selectedGame.movesSan.slice(0, limit),
-    };
-  }, [selectedGame, currentPly]);
+  }, [games, query, colorFilter, tcFilter, resultFilter, smartFilter]);
 
   const activeAnalyzedPly: AnalyzedPly | undefined = selectedGame?.reviewMoves?.[currentPly - 1];
 
+  // Current FEN & move list state for selected game (accounting for Retry, Show Best, or What-If sandbox)
+  const boardSnapshot = useMemo(() => {
+    if (!selectedGame) {
+      return {
+        fen: START_FEN,
+        lastMove: undefined as [string, string] | undefined,
+        destSquare: undefined as string | undefined,
+        plies: [] as string[],
+      };
+    }
+
+    // Determine base ply limit (if Retry or Show Best is active, start from fenBefore of currentPly)
+    const isBeforeMode = (retryMode || showBestStep !== null) && currentPly > 0;
+    const baseLimit = isBeforeMode
+      ? Math.max(0, currentPly - 1)
+      : Math.min(currentPly, selectedGame.movesSan.length);
+
+    const chess = new Chess();
+    let lastMove: [string, string] | undefined;
+    let destSquare: string | undefined;
+
+    for (let i = 0; i < baseLimit; i++) {
+      const mv = chess.move(selectedGame.movesSan[i]);
+      if (!mv) break;
+      if (i === baseLimit - 1) {
+        lastMove = [mv.from, mv.to];
+        destSquare = mv.to;
+      }
+    }
+
+    // Apply Show Best PV static steps if active
+    if (showBestStep !== null && showBestStep > 0 && activeAnalyzedPly?.pvSan?.length) {
+      const steps = activeAnalyzedPly.pvSan.slice(0, showBestStep);
+      for (const san of steps) {
+        const mv = chess.move(san);
+        if (!mv) break;
+        lastMove = [mv.from, mv.to];
+        destSquare = mv.to;
+      }
+    } else if (sandboxMoves.length > 0) {
+      for (const san of sandboxMoves) {
+        const mv = chess.move(san);
+        if (!mv) break;
+        lastMove = [mv.from, mv.to];
+        destSquare = mv.to;
+      }
+    }
+
+    return {
+      fen: chess.fen(),
+      lastMove,
+      destSquare,
+      plies: selectedGame.movesSan.slice(0, baseLimit),
+    };
+  }, [selectedGame, currentPly, retryMode, showBestStep, activeAnalyzedPly, sandboxMoves]);
+
+  const captured = useMemo(() => getCapturedPieces(boardSnapshot.fen), [boardSnapshot.fen]);
   const repDiff = useMemo(() => {
     if (!selectedGame) return null;
     return diffGameWithRepertoire(selectedGame, nodesMap);
   }, [selectedGame, nodesMap]);
+
+  const jumpToPly = useCallback(
+    (ply: number) => {
+      if (!selectedGame) return;
+      resetInteractiveModes();
+      setCurrentPly(Math.max(0, Math.min(selectedGame.movesSan.length, ply)));
+    },
+    [selectedGame, resetInteractiveModes]
+  );
+
+  // Sync Chess AI context + jump handler
+  useEffect(() => {
+    setContextState({
+      pageName: "Games & Review",
+      username,
+      activeGame: selectedGame,
+      currentPly,
+      currentFen: boardSnapshot.fen,
+      activeAnalyzedPly,
+    });
+    registerJumpHandler(jumpToPly);
+    return () => registerJumpHandler(null);
+  }, [username, selectedGame, currentPly, boardSnapshot.fen, activeAnalyzedPly, setContextState, registerJumpHandler, jumpToPly]);
 
   // Keyboard arrow navigation in Review view
   useEffect(() => {
@@ -195,19 +329,22 @@ function GamesContent() {
       if (["INPUT", "TEXTAREA", "SELECT"].includes((e.target as HTMLElement)?.tagName)) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
+        resetInteractiveModes();
         setCurrentPly((p) => Math.max(0, p - 1));
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
+        resetInteractiveModes();
         setCurrentPly((p) => Math.min(selectedGame.movesSan.length, p + 1));
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tab, selectedGame]);
+  }, [tab, selectedGame, resetInteractiveModes]);
 
-  // Live Stockfish Explorer when toggled ON
+  // Live Stockfish Explorer (auto-runs in What-If sandbox or when Live Engine toggled ON)
+  const shouldRunLiveEngine = tab === "library" && (liveEngineEnabled || sandboxMoves.length > 0);
   useEffect(() => {
-    if (!liveEngineEnabled || tab !== "library") return;
+    if (!shouldRunLiveEngine) return;
     let cancelled = false;
     stockfishEngine
       .evaluatePosition(boardSnapshot.fen, {
@@ -224,19 +361,21 @@ function GamesContent() {
     return () => {
       cancelled = true;
     };
-  }, [liveEngineEnabled, boardSnapshot.fen, tab]);
+  }, [shouldRunLiveEngine, boardSnapshot.fen]);
 
-  const handleAnalyzeSelected = async () => {
+  const handleAnalyzeSelected = async (depth = 14) => {
     if (!selectedGame || analyzingGame) return;
     analyzeAbortRef.current?.abort();
     const ctrl = new AbortController();
     analyzeAbortRef.current = ctrl;
     setAnalyzingGame(true);
+    setAnalyzingDepthLabel(`Depth ${depth}`);
     setAnalyzeProgress({ done: 0, total: selectedGame.movesSan.length });
 
     try {
       const result = await analyzeGameWithStockfish(selectedGame, nodesMap, {
-        depth: 10,
+        depth,
+        multiPv: depth >= 12 ? 2 : 1,
         signal: ctrl.signal,
         onProgress: (done, total) => setAnalyzeProgress({ done, total }),
       });
@@ -244,9 +383,14 @@ function GamesContent() {
       const updated: StoredGame = {
         ...selectedGame,
         analyzed: true,
+        reviewDepth: result.reviewDepth,
         whiteAccuracy: result.whiteAccuracy,
         blackAccuracy: result.blackAccuracy,
         userAccuracy: result.userAccuracy,
+        estimatedWhiteElo: result.estimatedWhiteElo,
+        estimatedBlackElo: result.estimatedBlackElo,
+        maxUserEvalCp: result.maxUserEvalCp,
+        minUserEvalCp: result.minUserEvalCp,
         counts: result.counts,
         reviewMoves: result.plies,
       };
@@ -258,8 +402,9 @@ function GamesContent() {
 
       setSelectedGame(updated);
       setGames((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      setReportOpen(true);
       setToast(
-        `Analysis complete! Accuracy: ${result.userAccuracy}% · Extracted ${result.extractedBlunders.length} tactical blunder puzzle(s) into Tactics Practice.`
+        `Review complete (Depth ${depth})! Accuracy: ${result.userAccuracy}% · Extracted ${result.extractedBlunders.length} puzzle(s) into Practice & Learn.`
       );
     } catch (err) {
       if ((err as Error).message !== "Analysis cancelled.") {
@@ -270,25 +415,30 @@ function GamesContent() {
     }
   };
 
-  const handleBatchScan = async () => {
+  const handleBatchScan = async (limit = 20) => {
     if (batchProgress || analyzingGame) return;
-    const targets = filteredGames.filter((g) => !g.analyzed).slice(0, 5);
+    const targets = games.filter((g) => !g.analyzed).slice(0, limit);
     if (targets.length === 0) {
-      setToast("All visible recent games are already analyzed!");
+      setToast("All synced games are already analyzed!");
       return;
     }
     let blundersAdded = 0;
     for (let i = 0; i < targets.length; i++) {
       const g = targets[i];
-      setBatchProgress(`Scanning game ${i + 1}/${targets.length}: vs ${g.opponentName}...`);
+      setBatchProgress(`Scanning ${i + 1}/${targets.length} (vs ${g.opponentName})...`);
       try {
-        const res = await analyzeGameWithStockfish(g, nodesMap, { depth: 8 });
+        const res = await analyzeGameWithStockfish(g, nodesMap, { depth: 10, multiPv: 1 });
         const updated: StoredGame = {
           ...g,
           analyzed: true,
+          reviewDepth: res.reviewDepth,
           whiteAccuracy: res.whiteAccuracy,
           blackAccuracy: res.blackAccuracy,
           userAccuracy: res.userAccuracy,
+          estimatedWhiteElo: res.estimatedWhiteElo,
+          estimatedBlackElo: res.estimatedBlackElo,
+          maxUserEvalCp: res.maxUserEvalCp,
+          minUserEvalCp: res.minUserEvalCp,
           counts: res.counts,
           reviewMoves: res.plies,
         };
@@ -298,12 +448,72 @@ function GamesContent() {
           blundersAdded += res.extractedBlunders.length;
         }
         setGames((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+        setSelectedGame((prev) => (prev?.id === updated.id ? updated : prev));
       } catch {
-        // continue to next game
+        // continue
       }
     }
     setBatchProgress(null);
-    setToast(`Batch scan finished (${targets.length} games). Added ${blundersAdded} puzzles to Personal Blunders!`);
+    setToast(`Fast-Scan finished (${targets.length} games). Added ${blundersAdded} puzzles to Tactics!`);
+  };
+
+  const handleBoardMove = async (mv: { from: string; to: string; promotion?: string; san: string; uci: string }) => {
+    if (retryMode && activeAnalyzedPly) {
+      if (mv.uci === activeAnalyzedPly.bestMoveUci || mv.san === activeAnalyzedPly.bestMoveSan) {
+        setRetryFeedback({
+          ok: true,
+          msg: `Great find! ${mv.san} is the engine's #1 move. ${activeAnalyzedPly.deeperExplanation?.bestMoveText || ""}`,
+        });
+        return;
+      }
+      // Evaluate user's retry attempt quickly
+      try {
+        const chess = new Chess(activeAnalyzedPly.fenBefore);
+        chess.move(mv.san);
+        const res = await stockfishEngine.evaluatePosition(chess.fen(), { depth: 11, multiPv: 1 });
+        const evalAfter = res.lines[0]?.cpWhite ?? activeAnalyzedPly.evalBeforeCp;
+        const moverColor: PlayerColor = activeAnalyzedPly.ply % 2 === 1 ? "white" : "black";
+        const { classification } = classifyMove({
+          moverColor,
+          evalBeforeCp: activeAnalyzedPly.evalBeforeCp,
+          evalAfterCp: evalAfter,
+          playedUci: mv.uci,
+          bestUci: activeAnalyzedPly.bestMoveUci,
+          ply: activeAnalyzedPly.ply,
+        });
+        if (classification === "best" || classification === "excellent" || classification === "good" || classification === "great") {
+          setRetryFeedback({
+            ok: true,
+            msg: `Nice! ${mv.san} is a ${CLASSIFICATION_META[classification].label} alternative (top was ${activeAnalyzedPly.bestMoveSan}).`,
+          });
+        } else {
+          setRetryFeedback({
+            ok: false,
+            msg: `${mv.san} is still a ${CLASSIFICATION_META[classification].label}. Try again or click Show Best!`,
+          });
+        }
+      } catch {
+        setRetryFeedback({ ok: false, msg: `Not quite (${mv.san}). Try finding a stronger move!` });
+      }
+      return;
+    }
+
+    // Free What-If Sandbox exploration
+    setShowBestStep(null);
+    setSandboxMoves((prev) => [...prev, mv.san]);
+  };
+
+  const handleNextKeyMoment = () => {
+    if (!selectedGame?.reviewMoves) return;
+    const keySet = new Set<MoveClassification>(["brilliant", "great", "mistake", "miss", "blunder"]);
+    const next = selectedGame.reviewMoves.find((p) => p.ply > currentPly && keySet.has(p.classification));
+    if (next) {
+      jumpToPly(next.ply);
+    } else {
+      const first = selectedGame.reviewMoves.find((p) => keySet.has(p.classification));
+      if (first) jumpToPly(first.ply);
+      else setToast("No major turning points flagged in this game.");
+    }
   };
 
   const handlePinToNotebook = async () => {
@@ -320,7 +530,7 @@ function GamesContent() {
       "",
       `## Key Position (Move ${moveNum || 1})`,
       `[[fen:${boardSnapshot.fen}]]`,
-      activeAnalyzedPly ? `\n**Coach Note:** ${activeAnalyzedPly.coachExplanation}` : "",
+      activeAnalyzedPly ? `\n**Coach Note:** ${activeAnalyzedPly.shortSummary || activeAnalyzedPly.coachExplanation}` : "",
       `\n[[game:${selectedGame.id}#${currentPly}]]`,
     ].join("\n");
 
@@ -335,7 +545,7 @@ function GamesContent() {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
-    setToast(`Pinned position (Move ${moveNum}) into Chess Notebook -> annotated-key-games!`);
+    setToast(`Pinned Move ${moveNum} to Study Notes!`);
   };
 
   // Personal Tree Tab computed state
@@ -355,15 +565,71 @@ function GamesContent() {
   const leaks = useMemo(() => detectOpeningLeaks(games, 2), [games]);
   const diagnostics = useMemo(() => analyzePhaseAndClock(games), [games]);
 
-  // Display eval values (live engine overrides precomputed ply eval if enabled)
+  // Display eval values
   const displayEvalCp =
-    liveEngineEnabled && liveEval?.lines[0]
+    shouldRunLiveEngine && liveEval?.lines[0]
       ? liveEval.lines[0].cpWhite
       : activeAnalyzedPly?.evalAfterCp ?? 0;
   const displayMate =
-    liveEngineEnabled && liveEval?.lines[0]
+    shouldRunLiveEngine && liveEval?.lines[0]
       ? liveEval.lines[0].mateWhite
       : activeAnalyzedPly?.mateAfter ?? null;
+
+  // Board arrows & badge
+  const boardArrows = useMemo(() => {
+    if (retryMode) return [];
+    if (showBestStep !== null && activeAnalyzedPly && activeAnalyzedPly.bestMoveUci.length >= 4) {
+      return [
+        {
+          orig: activeAnalyzedPly.bestMoveUci.slice(0, 2),
+          dest: activeAnalyzedPly.bestMoveUci.slice(2, 4),
+          brush: "green" as const,
+        },
+      ];
+    }
+    if (
+      sandboxMoves.length === 0 &&
+      activeAnalyzedPly &&
+      (activeAnalyzedPly.classification === "blunder" ||
+        activeAnalyzedPly.classification === "mistake" ||
+        activeAnalyzedPly.classification === "miss") &&
+      activeAnalyzedPly.bestMoveUci.length >= 4
+    ) {
+      return [
+        {
+          orig: activeAnalyzedPly.bestMoveUci.slice(0, 2),
+          dest: activeAnalyzedPly.bestMoveUci.slice(2, 4),
+          brush: "green" as const,
+        },
+      ];
+    }
+    return [];
+  }, [retryMode, showBestStep, sandboxMoves.length, activeAnalyzedPly]);
+
+  const boardMoveBadge = useMemo(() => {
+    if (retryMode || showBestStep !== null || sandboxMoves.length > 0) return null;
+    if (!activeAnalyzedPly || !boardSnapshot.destSquare) return null;
+    return {
+      square: boardSnapshot.destSquare,
+      classification: activeAnalyzedPly.classification,
+    };
+  }, [retryMode, showBestStep, sandboxMoves.length, activeAnalyzedPly, boardSnapshot.destSquare]);
+
+  // Move counts for Report Card (both sides)
+  const reportCounts = useMemo(() => {
+    if (!selectedGame?.reviewMoves) return null;
+    const white: Record<MoveClassification, number> = {
+      brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, inaccuracy: 0, mistake: 0, miss: 0, blunder: 0,
+    };
+    const black: Record<MoveClassification, number> = {
+      brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, inaccuracy: 0, mistake: 0, miss: 0, blunder: 0,
+    };
+    for (const p of selectedGame.reviewMoves) {
+      if (p.ply % 2 === 1) white[p.classification]++;
+      else black[p.classification]++;
+    }
+    return { white, black };
+  }, [selectedGame]);
 
   const handleLoadPastedPgn = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -413,18 +679,82 @@ function GamesContent() {
     setGames((prev) => [customGame, ...prev]);
     setSelectedGame(customGame);
     setOrientation(pasteColor);
-    setCurrentPly(0);
+    jumpToPly(0);
     setTab("library");
-    setToast("Loaded PGN into Review Studio! Click Analyze Full Game to run Stockfish 19.");
+    setToast("Loaded PGN into Review Studio! Click Review Game to run Stockfish 19.");
   };
+
+  const topIsWhite = orientation === "black";
+  const topPlayerName = topIsWhite
+    ? selectedGame?.userColor === "white"
+      ? `${username} (${selectedGame.userRating || "?"})`
+      : `${selectedGame?.opponentName} (${selectedGame?.opponentRating || "?"})`
+    : selectedGame?.userColor === "black"
+      ? `${username} (${selectedGame.userRating || "?"})`
+      : `${selectedGame?.opponentName} (${selectedGame?.opponentRating || "?"})`;
+
+  const bottomPlayerName = !topIsWhite
+    ? selectedGame?.userColor === "white"
+      ? `${username} (${selectedGame.userRating || "?"})`
+      : `${selectedGame?.opponentName} (${selectedGame?.opponentRating || "?"})`
+    : selectedGame?.userColor === "black"
+      ? `${username} (${selectedGame.userRating || "?"})`
+      : `${selectedGame?.opponentName} (${selectedGame?.opponentRating || "?"})`;
+
+  const topClockSec = useMemo(() => {
+    if (!selectedGame || currentPly === 0) return undefined;
+    const isWhiteTop = topIsWhite;
+    for (let i = currentPly - 1; i >= 0; i--) {
+      if ((i % 2 === 0) === isWhiteTop && selectedGame.clocksSec[i] != null) {
+        return selectedGame.clocksSec[i];
+      }
+    }
+    return undefined;
+  }, [selectedGame, currentPly, topIsWhite]);
+
+  const bottomClockSec = useMemo(() => {
+    if (!selectedGame || currentPly === 0) return undefined;
+    const isWhiteBottom = !topIsWhite;
+    for (let i = currentPly - 1; i >= 0; i--) {
+      if ((i % 2 === 0) === isWhiteBottom && selectedGame.clocksSec[i] != null) {
+        return selectedGame.clocksSec[i];
+      }
+    }
+    return undefined;
+  }, [selectedGame, currentPly, topIsWhite]);
+
+  const canRetry = Boolean(
+    activeAnalyzedPly &&
+      selectedGame &&
+      (activeAnalyzedPly.ply % 2 === 1 ? "white" : "black") === selectedGame.userColor &&
+      (activeAnalyzedPly.classification === "blunder" ||
+        activeAnalyzedPly.classification === "mistake" ||
+        activeAnalyzedPly.classification === "miss")
+  );
+
+  const canShowBest = Boolean(
+    activeAnalyzedPly &&
+      activeAnalyzedPly.bestMoveSan &&
+      activeAnalyzedPly.bestMoveSan !== activeAnalyzedPly.moveSan
+  );
 
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">Games Review &amp; Pattern Miner</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-bold tracking-tight">Games &amp; Review Studio</h1>
+            <Link
+              href="/guide#games-review"
+              className="p-1 rounded-full hover:bg-white/10"
+              style={{ color: "var(--muted)" }}
+              title="How Review Studio works"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </Link>
+          </div>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-            Unlimited Stockfish 19 WASM review, plain-English coach explanations, OpeningTree explorer &amp; leak diagnostics.
+            Free Chess.com-style Stockfish 19 review for <span className="font-mono text-emerald-400">{username}</span> — move badges, Retry Blunder, and Explain Deeper.
           </p>
         </div>
 
@@ -473,13 +803,37 @@ function GamesContent() {
                 className="xl:col-span-6 rounded-2xl border p-4 space-y-3"
                 style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
               >
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <div className="font-semibold">
-                    {selectedGame.userColor === "black" ? `${username} (${selectedGame.userRating})` : `${selectedGame.opponentName} (${selectedGame.opponentRating})`}
+                {/* Mode Banner (Retry / Show Best / Sandbox) */}
+                {(retryMode || showBestStep !== null || sandboxMoves.length > 0) && (
+                  <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-medium text-sky-200">
+                      {retryMode
+                        ? "Retry Mode: Play a stronger move on the board!"
+                        : showBestStep !== null
+                          ? `Inspecting Best Continuation (${activeAnalyzedPly?.bestMoveSan})`
+                          : `Exploring What-If Variation (${sandboxMoves.join(" ")})`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetInteractiveModes}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-200 font-semibold cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Back to Game
+                    </button>
                   </div>
-                  {activeAnalyzedPly?.clockRemainingSec != null && (
+                )}
+
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="font-semibold flex items-center flex-wrap">
+                    <span>{topPlayerName}</span>
+                    <CapturedRow
+                      pieces={topIsWhite ? captured.capturedByWhite : captured.capturedByBlack}
+                      adv={topIsWhite ? captured.whiteAdv : captured.blackAdv}
+                    />
+                  </div>
+                  {topClockSec != null && (
                     <span className="font-mono px-2 py-0.5 rounded bg-white/5">
-                      ⏱ {formatClock(activeAnalyzedPly.clockRemainingSec)}
+                      ⏱ {formatClock(topClockSec)}
                     </span>
                   )}
                 </div>
@@ -490,31 +844,32 @@ function GamesContent() {
                     <InteractiveBoard
                       fen={boardSnapshot.fen}
                       orientation={orientation}
-                      interactive={false}
-                      lastMove={boardSnapshot.lastMove}
-                      arrows={
-                        activeAnalyzedPly &&
-                        (activeAnalyzedPly.classification === "blunder" ||
-                          activeAnalyzedPly.classification === "mistake") &&
-                        activeAnalyzedPly.bestMoveUci.length >= 4
-                          ? [
-                              {
-                                orig: activeAnalyzedPly.bestMoveUci.slice(0, 2),
-                                dest: activeAnalyzedPly.bestMoveUci.slice(2, 4),
-                                brush: "green",
-                              },
-                            ]
-                          : []
+                      interactive={true}
+                      allowedColor={
+                        retryMode && selectedGame ? selectedGame.userColor : "both"
                       }
+                      lastMove={boardSnapshot.lastMove}
+                      arrows={boardArrows}
+                      moveBadge={boardMoveBadge}
+                      onMove={handleBoardMove}
                     />
                   </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-xs">
-                  <div className="font-semibold">
-                    {selectedGame.userColor === "white" ? `${username} (${selectedGame.userRating})` : `${selectedGame.opponentName} (${selectedGame.opponentRating})`}
+                  <div className="font-semibold flex items-center flex-wrap">
+                    <span>{bottomPlayerName}</span>
+                    <CapturedRow
+                      pieces={!topIsWhite ? captured.capturedByWhite : captured.capturedByBlack}
+                      adv={!topIsWhite ? captured.whiteAdv : captured.blackAdv}
+                    />
                   </div>
-                  <div className="flex items-center gap-1">
+                  <div className="flex items-center gap-1.5">
+                    {bottomClockSec != null && (
+                      <span className="font-mono px-2 py-0.5 rounded bg-white/5 mr-1">
+                        ⏱ {formatClock(bottomClockSec)}
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => setOrientation((o) => (o === "white" ? "black" : "white"))}
@@ -526,7 +881,7 @@ function GamesContent() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCurrentPly(0)}
+                      onClick={() => jumpToPly(0)}
                       className="p-1.5 rounded-lg border hover:bg-white/5 cursor-pointer"
                       style={{ borderColor: "var(--border)" }}
                       aria-label="Start of game"
@@ -535,7 +890,7 @@ function GamesContent() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCurrentPly((p) => Math.max(0, p - 1))}
+                      onClick={() => jumpToPly(currentPly - 1)}
                       className="p-1.5 rounded-lg border hover:bg-white/5 cursor-pointer"
                       style={{ borderColor: "var(--border)" }}
                       aria-label="Previous move"
@@ -544,7 +899,7 @@ function GamesContent() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCurrentPly((p) => Math.min(selectedGame.movesSan.length, p + 1))}
+                      onClick={() => jumpToPly(currentPly + 1)}
                       className="p-1.5 rounded-lg border hover:bg-white/5 cursor-pointer"
                       style={{ borderColor: "var(--border)" }}
                       aria-label="Next move"
@@ -553,7 +908,7 @@ function GamesContent() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setCurrentPly(selectedGame.movesSan.length)}
+                      onClick={() => jumpToPly(selectedGame.movesSan.length)}
                       className="p-1.5 rounded-lg border hover:bg-white/5 cursor-pointer"
                       style={{ borderColor: "var(--border)" }}
                       aria-label="End of game"
@@ -567,16 +922,17 @@ function GamesContent() {
                   <EvalGraph
                     plies={selectedGame.reviewMoves}
                     currentPly={currentPly}
-                    onSelectPly={(p) => setCurrentPly(p)}
+                    onSelectPly={jumpToPly}
                   />
                 )}
               </div>
 
-              {/* Coach & Move List Column */}
+              {/* Coach, Report Card & Move List Column */}
               <div
-                className="xl:col-span-6 rounded-2xl border p-4 flex flex-col gap-3.5"
+                className="xl:col-span-6 rounded-2xl border p-4 flex flex-col gap-3"
                 style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
               >
+                {/* Header & Review Buttons */}
                 <div className="flex items-start justify-between gap-3 flex-wrap">
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
@@ -597,12 +953,10 @@ function GamesContent() {
                       <span>{new Date(selectedGame.endTime * 1000).toLocaleDateString()}</span>
                       <span>·</span>
                       <span className="capitalize">{selectedGame.timeClass}</span>
-                      {selectedGame.userAccuracy != null && (
+                      {selectedGame.reviewDepth && (
                         <>
                           <span>·</span>
-                          <span className="text-emerald-400 font-semibold">
-                            Accuracy: {selectedGame.userAccuracy}%
-                          </span>
+                          <span>Depth {selectedGame.reviewDepth}</span>
                         </>
                       )}
                       {selectedGame.url && (
@@ -618,111 +972,362 @@ function GamesContent() {
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleAnalyzeSelected}
-                    disabled={analyzingGame}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-                  >
-                    <Cpu className={`w-4 h-4 ${analyzingGame ? "animate-spin" : ""}`} />
-                    <span>
-                      {analyzingGame
-                        ? `Analyzing ${analyzeProgress.done}/${analyzeProgress.total}...`
-                        : selectedGame.analyzed
-                          ? "Re-Analyze (Stockfish 19)"
-                          : "Analyze Full Game (Free)"}
-                    </span>
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      onClick={() => handleAnalyzeSelected(14)}
+                      disabled={analyzingGame}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      <Cpu className={`w-3.5 h-3.5 ${analyzingGame ? "animate-spin" : ""}`} />
+                      <span>
+                        {analyzingGame
+                          ? `${analyzingDepthLabel}: ${analyzeProgress.done}/${analyzeProgress.total}`
+                          : selectedGame.analyzed
+                            ? "Re-Review (d14)"
+                            : "Review Game (Free)"}
+                      </span>
+                    </button>
+                    {!analyzingGame ? (
+                      <button
+                        type="button"
+                        onClick={() => handleAnalyzeSelected(20)}
+                        className="px-2.5 py-2 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
+                        style={{ borderColor: "var(--border)" }}
+                        title="Run deeper Stockfish analysis at Depth 20"
+                      >
+                        Deep (d20)
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => analyzeAbortRef.current?.abort()}
+                        className="px-2.5 py-2 rounded-lg border border-rose-500/40 text-rose-300 text-xs font-medium cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {/* Repertoire Diff Banner */}
-                {repDiff && (
+                {/* Game Report Card */}
+                {selectedGame.analyzed && reportCounts && (
                   <div
-                    className="rounded-xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-2 flex-wrap"
+                    className="rounded-xl border overflow-hidden"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setReportOpen((o) => !o)}
+                      className="w-full px-3.5 py-2 flex items-center justify-between text-xs font-semibold cursor-pointer hover:bg-white/5"
+                    >
+                      <span className="flex items-center gap-2">
+                        <span>Game Report</span>
+                        <span className="font-mono text-emerald-400">
+                          White {selectedGame.whiteAccuracy ?? "—"}% · Black {selectedGame.blackAccuracy ?? "—"}%
+                        </span>
+                      </span>
+                      {reportOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                    </button>
+                    {reportOpen && (
+                      <div className="px-3.5 pb-3 pt-1 space-y-2 border-t" style={{ borderColor: "var(--border)" }}>
+                        <div className="grid grid-cols-2 gap-2 text-xs">
+                          <div className="rounded-lg p-2 border flex items-center justify-between" style={{ borderColor: "var(--border)" }}>
+                            <div>
+                              <div className="text-[11px]" style={{ color: "var(--muted)" }}>White Accuracy</div>
+                              <div className="text-base font-bold font-mono">{selectedGame.whiteAccuracy}%</div>
+                            </div>
+                            {selectedGame.estimatedWhiteElo && (
+                              <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white/10">
+                                ~{selectedGame.estimatedWhiteElo} Elo
+                              </span>
+                            )}
+                          </div>
+                          <div className="rounded-lg p-2 border flex items-center justify-between" style={{ borderColor: "var(--border)" }}>
+                            <div>
+                              <div className="text-[11px]" style={{ color: "var(--muted)" }}>Black Accuracy</div>
+                              <div className="text-base font-bold font-mono">{selectedGame.blackAccuracy}%</div>
+                            </div>
+                            {selectedGame.estimatedBlackElo && (
+                              <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-white/10">
+                                ~{selectedGame.estimatedBlackElo} Elo
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Classification Breakdown Chips (click to jump) */}
+                        <div className="flex flex-wrap gap-1.5">
+                          {CLASSIFICATION_ORDER.map((cls) => {
+                            const wCount = reportCounts.white[cls];
+                            const bCount = reportCounts.black[cls];
+                            if (wCount === 0 && bCount === 0) return null;
+                            const meta = CLASSIFICATION_META[cls];
+                            return (
+                              <button
+                                key={cls}
+                                type="button"
+                                onClick={() => {
+                                  const next =
+                                    selectedGame.reviewMoves?.find((p) => p.ply > currentPly && p.classification === cls) ||
+                                    selectedGame.reviewMoves?.find((p) => p.classification === cls);
+                                  if (next) jumpToPly(next.ply);
+                                }}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] cursor-pointer hover:opacity-90 ${meta.badgeClass}`}
+                                title={`${meta.label}: White ${wCount} / Black ${bCount} (click to jump)`}
+                              >
+                                <span className="font-bold">{meta.symbol}</span>
+                                <span>{meta.label}</span>
+                                <span className="font-mono opacity-85">
+                                  {wCount}/{bCount}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Repertoire Diff Banner */}
+                {repDiff && repDiff.firstDeviationPly && (
+                  <div
+                    className="rounded-xl border px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap"
                     style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                   >
                     <div className="flex items-center gap-2">
-                      <GitBranch className="w-4 h-4 text-sky-400 shrink-0" />
-                      {repDiff.firstDeviationPly ? (
-                        <span>
-                          In your saved prep through ply {repDiff.inBookPlies}.{" "}
-                          <strong>
-                            {repDiff.deviatedBy === "user" ? "You" : "Opponent"} deviated
-                          </strong>{" "}
-                          at move {Math.ceil(repDiff.firstDeviationPly / 2)} with{" "}
-                          <code className="font-mono font-bold">{repDiff.deviationMoveSan}</code>
-                          {repDiff.expectedUserMoves.length > 0 &&
-                            ` (saved: ${repDiff.expectedUserMoves.join(", ")})`}
-                          .
-                        </span>
-                      ) : repDiff.inBookPlies > 0 ? (
-                        <span>Matched your Opening Prep for {repDiff.inBookPlies} plies.</span>
-                      ) : (
-                        <span>Position not yet in your saved Opening Prep tree.</span>
-                      )}
+                      <GitBranch className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      <span>
+                        <strong>{repDiff.deviatedBy === "user" ? "You" : "Opponent"}</strong> left your Opening Prep at move{" "}
+                        {Math.ceil(repDiff.firstDeviationPly / 2)} (
+                        <code className="font-mono font-bold">{repDiff.deviationMoveSan}</code>).
+                      </span>
                     </div>
                     <button
                       type="button"
                       onClick={() => setQuickSaveOpen(true)}
                       className="text-emerald-400 hover:underline font-semibold cursor-pointer"
                     >
-                      + Save Line to Prep
+                      + Save to Prep
                     </button>
                   </div>
                 )}
 
-                {/* Chessiro-Style Plain-English Coach Box */}
+                {/* Coach Review Card + Interactive Actions */}
                 <div
-                  className="rounded-xl border p-3.5 space-y-2"
+                  className="rounded-xl border p-3.5 space-y-2.5"
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="text-xs font-bold uppercase tracking-wide text-emerald-400 flex items-center gap-1.5">
                       <Sparkles className="w-3.5 h-3.5" />
                       <span>Coach Review</span>
                     </div>
-                    {activeAnalyzedPly && (
-                      <span
-                        className={`px-2 py-0.5 rounded border text-[11px] font-semibold uppercase ${
-                          CLASS_STYLES[activeAnalyzedPly.classification].badge
-                        }`}
-                      >
-                        {activeAnalyzedPly.moveSan} · {activeAnalyzedPly.classification}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1.5">
+                      {activeAnalyzedPly && (
+                        <span
+                          className={`px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                            CLASSIFICATION_META[activeAnalyzedPly.classification].badgeClass
+                          }`}
+                        >
+                          {CLASSIFICATION_META[activeAnalyzedPly.classification].symbol}{" "}
+                          {activeAnalyzedPly.moveSan} · {CLASSIFICATION_META[activeAnalyzedPly.classification].label}
+                        </span>
+                      )}
+                      {selectedGame.reviewMoves && selectedGame.reviewMoves.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleNextKeyMoment}
+                          className="px-2 py-0.5 rounded border text-[11px] font-medium hover:bg-white/5 cursor-pointer"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          Next Key Moment →
+                        </button>
+                      )}
+                    </div>
                   </div>
+
                   <p className="text-sm leading-relaxed">
                     {activeAnalyzedPly
-                      ? activeAnalyzedPly.coachExplanation
+                      ? activeAnalyzedPly.shortSummary || activeAnalyzedPly.coachExplanation
                       : currentPly === 0
-                        ? "Click Analyze Full Game (or step through moves with →) to get Stockfish 19 move evaluations and plain-English coaching."
+                        ? "Click Review Game (Free) above to get Stockfish 19 move badges, accuracy, turning points, and plain-English coaching."
                         : `Move ${Math.ceil(currentPly / 2)}: ${
                             selectedGame.movesSan[currentPly - 1]
-                          }. Run Stockfish 19 analysis to see move classification, evaluation swing, and best continuation.`}
+                          }. Run Review Game to see move classification and best continuation.`}
                   </p>
+
+                  {/* Interactive Retry / Show Best / Explain Deeper / Ask AI Row */}
+                  {activeAnalyzedPly && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {canRetry && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowBestStep(null);
+                            setSandboxMoves([]);
+                            setRetryFeedback(null);
+                            setRetryMode((r) => !r);
+                          }}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer ${
+                            retryMode
+                              ? "bg-amber-500/20 border-amber-500/40 text-amber-200"
+                              : "hover:bg-white/5"
+                          }`}
+                          style={!retryMode ? { borderColor: "var(--border)" } : undefined}
+                        >
+                          <Target className="w-3.5 h-3.5 text-amber-400" />
+                          <span>{retryMode ? "Cancel Retry" : "Retry Move"}</span>
+                        </button>
+                      )}
+
+                      {canShowBest && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRetryMode(false);
+                            setRetryFeedback(null);
+                            setSandboxMoves([]);
+                            setShowBestStep((s) => (s === null ? 0 : null));
+                          }}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border cursor-pointer ${
+                            showBestStep !== null
+                              ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-200"
+                              : "hover:bg-white/5"
+                          }`}
+                          style={showBestStep === null ? { borderColor: "var(--border)" } : undefined}
+                        >
+                          <Eye className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>
+                            {showBestStep !== null
+                              ? "Hide Best"
+                              : `Show Best (${activeAnalyzedPly.bestMoveSan})`}
+                          </span>
+                        </button>
+                      )}
+
+                      {activeAnalyzedPly.deeperExplanation && (
+                        <button
+                          type="button"
+                          onClick={() => setDeeperOpen((o) => !o)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold hover:bg-white/5 cursor-pointer"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          <span>{deeperOpen ? "Hide Details" : "Explain Deeper"}</span>
+                          {deeperOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => askAi("Why is this move not better?")}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-medium text-emerald-300 hover:bg-emerald-500/10 cursor-pointer ml-auto"
+                        style={{ borderColor: "var(--border)" }}
+                      >
+                        <Sparkles className="w-3 h-3" /> Ask Chess AI
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Retry Feedback */}
+                  {retryFeedback && (
+                    <div
+                      className={`rounded-lg border px-3 py-2 text-xs ${
+                        retryFeedback.ok
+                          ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+                          : "bg-amber-500/15 border-amber-500/40 text-amber-200"
+                      }`}
+                    >
+                      {retryFeedback.msg}
+                    </div>
+                  )}
+
+                  {/* Show Best Static Line Explorer */}
+                  {showBestStep !== null && activeAnalyzedPly?.pvSan && activeAnalyzedPly.pvSan.length > 0 && (
+                    <div className="rounded-lg border p-2.5 space-y-1.5" style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}>
+                      <div className="text-[11px] font-semibold" style={{ color: "var(--muted)" }}>
+                        Best Continuation (click any move to preview position):
+                      </div>
+                      <div className="flex flex-wrap gap-1 font-mono text-xs">
+                        {activeAnalyzedPly.pvSan.slice(0, 6).map((san, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setShowBestStep(idx + 1)}
+                            className={`px-2 py-0.5 rounded border cursor-pointer ${
+                              showBestStep === idx + 1
+                                ? "bg-emerald-500/25 border-emerald-500/50 text-emerald-200"
+                                : "hover:bg-white/5"
+                            }`}
+                            style={showBestStep !== idx + 1 ? { borderColor: "var(--border)" } : undefined}
+                          >
+                            {san}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Explain Deeper Expanded Panel */}
+                  {deeperOpen && activeAnalyzedPly?.deeperExplanation && (
+                    <div
+                      className="rounded-lg border p-3 space-y-2 text-xs"
+                      style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="font-semibold text-emerald-300">
+                          {activeAnalyzedPly.deeperExplanation.verdict}
+                        </span>
+                        <span className="font-mono text-[11px]" style={{ color: "var(--muted)" }}>
+                          {activeAnalyzedPly.deeperExplanation.winSwingText}
+                        </span>
+                      </div>
+                      {activeAnalyzedPly.deeperExplanation.refutationText && (
+                        <p className="text-rose-300">{activeAnalyzedPly.deeperExplanation.refutationText}</p>
+                      )}
+                      {activeAnalyzedPly.deeperExplanation.bestMoveText && (
+                        <p className="text-emerald-300">{activeAnalyzedPly.deeperExplanation.bestMoveText}</p>
+                      )}
+                      {activeAnalyzedPly.deeperExplanation.tacticalMotifs.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {activeAnalyzedPly.deeperExplanation.tacticalMotifs.map((m, i) => (
+                            <span key={i} className="px-2 py-0.5 rounded bg-white/5 border text-[11px]" style={{ borderColor: "var(--border)" }}>
+                              {m}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {activeAnalyzedPly.deeperExplanation.positionalNotes.map((n, i) => (
+                        <p key={i} style={{ color: "var(--muted)" }}>
+                          • {n}
+                        </p>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
-                {/* Live Engine Lines Toggle */}
+                {/* Live Engine Multi-PV Toggle (auto-visible in sandbox or toggled) */}
                 <div
-                  className="rounded-xl border p-3 space-y-2"
+                  className="rounded-xl border p-2.5 space-y-1.5"
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
                   <div className="flex items-center justify-between">
                     <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
                       <input
                         type="checkbox"
-                        checked={liveEngineEnabled}
+                        checked={shouldRunLiveEngine}
                         onChange={(e) => setLiveEngineEnabled(e.target.checked)}
                       />
-                      <span>Live Stockfish 19 Multi-PV Lines (depth 13)</span>
+                      <span>Live Stockfish 19 Lines {sandboxMoves.length > 0 ? "(What-If)" : ""}</span>
                     </label>
-                    {liveEngineEnabled && liveEval && (
+                    {shouldRunLiveEngine && liveEval && (
                       <span className="text-[11px] font-mono" style={{ color: "var(--muted)" }}>
                         d={liveEval.depth}
                       </span>
                     )}
                   </div>
-                  {liveEngineEnabled && (
+                  {shouldRunLiveEngine && (
                     <div className="space-y-1 text-xs font-mono">
                       {liveEval?.lines.length ? (
                         liveEval.lines.map((l) => (
@@ -749,7 +1354,7 @@ function GamesContent() {
                     style={{ borderColor: "var(--border)" }}
                   >
                     <BookmarkPlus className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Save Moves to Opening Prep</span>
+                    <span>Save to Opening Prep</span>
                   </button>
                   <button
                     type="button"
@@ -758,13 +1363,13 @@ function GamesContent() {
                     style={{ borderColor: "var(--border)" }}
                   >
                     <FileText className="w-3.5 h-3.5 text-sky-400" />
-                    <span>Pin Position to Notebook</span>
+                    <span>Pin to Study Notes</span>
                   </button>
                 </div>
 
                 {/* Move List */}
                 <div
-                  className="rounded-xl border p-3 max-h-56 overflow-y-auto scroller"
+                  className="rounded-xl border p-3 max-h-52 overflow-y-auto scroller"
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-1 text-xs font-mono">
@@ -773,11 +1378,16 @@ function GamesContent() {
                       const analyzed = selectedGame.reviewMoves?.[idx];
                       const active = currentPly === plyNum;
                       const cls = analyzed?.classification;
+                      const showTag =
+                        cls &&
+                        cls !== "good" &&
+                        cls !== "excellent" &&
+                        cls !== "best";
                       return (
                         <button
                           key={plyNum}
                           type="button"
-                          onClick={() => setCurrentPly(plyNum)}
+                          onClick={() => jumpToPly(plyNum)}
                           className={`px-2 py-1 rounded text-left flex items-center justify-between gap-1 cursor-pointer ${
                             active
                               ? "bg-emerald-500/25 text-emerald-200 border border-emerald-500/40"
@@ -788,11 +1398,11 @@ function GamesContent() {
                             {idx % 2 === 0 ? `${Math.floor(idx / 2) + 1}. ` : "... "}
                             {san}
                           </span>
-                          {cls && (cls === "blunder" || cls === "mistake" || cls === "inaccuracy" || cls === "brilliant") && (
+                          {showTag && cls && (
                             <span
-                              className={`px-1 rounded text-[10px] border ${CLASS_STYLES[cls].badge}`}
+                              className={`px-1 rounded text-[10px] border ${CLASSIFICATION_META[cls].badgeClass}`}
                             >
-                              {CLASS_STYLES[cls].label}
+                              {CLASSIFICATION_META[cls].symbol}
                             </span>
                           )}
                         </button>
@@ -818,7 +1428,7 @@ function GamesContent() {
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     placeholder="Filter opponent or opening..."
-                    className="pl-8 pr-3 py-1.5 rounded-lg border text-xs w-52"
+                    className="pl-8 pr-3 py-1.5 rounded-lg border text-xs w-48"
                     style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                   />
                 </div>
@@ -859,14 +1469,40 @@ function GamesContent() {
 
               <button
                 type="button"
-                onClick={handleBatchScan}
+                onClick={() => handleBatchScan(20)}
                 disabled={Boolean(batchProgress) || analyzingGame}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold hover:bg-white/5 cursor-pointer disabled:opacity-50"
                 style={{ borderColor: "var(--border)" }}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${batchProgress ? "animate-spin" : ""}`} />
-                <span>{batchProgress || "Quick-Scan 5 Unanalyzed Games"}</span>
+                <span>{batchProgress || "Fast-Scan Last 20 Unanalyzed"}</span>
               </button>
+            </div>
+
+            {/* Smart Filter Pills */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: "all", label: "All Games" },
+                  { id: "thrown", label: "Thrown Wins (+3/+5 → Lost)" },
+                  { id: "quick-losses", label: "Quick Losses (≤20m)" },
+                  { id: "unreviewed", label: "Unreviewed" },
+                ] as const
+              ).map((pill) => (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => setSmartFilter(pill.id)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer ${
+                    smartFilter === pill.id
+                      ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                      : "hover:bg-white/5"
+                  }`}
+                  style={smartFilter !== pill.id ? { borderColor: "var(--border)" } : undefined}
+                >
+                  {pill.label}
+                </button>
+              ))}
             </div>
 
             <div className="table-wrapper max-h-[420px]">
@@ -883,59 +1519,78 @@ function GamesContent() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredGames.slice(0, 80).map((g) => {
-                    const isSelected = selectedGame?.id === g.id;
-                    return (
-                      <tr
-                        key={g.id}
-                        onClick={() => {
-                          setSelectedGame(g);
-                          setOrientation(g.userColor);
-                          setCurrentPly(0);
-                          window.scrollTo({ top: 0, behavior: "smooth" });
-                        }}
-                        className={`cursor-pointer ${isSelected ? "bg-emerald-500/10" : ""}`}
-                      >
-                        <th className="font-mono text-xs whitespace-nowrap">
-                          {new Date(g.endTime * 1000).toLocaleDateString()}
-                        </th>
-                        <td data-label="Opponent" className="font-medium">
-                          {g.opponentName} ({g.opponentRating})
-                        </td>
-                        <td data-label="Color" className="capitalize">
-                          {g.userColor}
-                        </td>
-                        <td data-label="Opening" className="max-w-[260px] truncate" title={g.ecoName}>
-                          {g.ecoName}
-                        </td>
-                        <td data-label="Speed" className="capitalize text-xs">
-                          {g.timeClass}
-                        </td>
-                        <td data-label="Result">
-                          <span
-                            className={`px-2 py-0.5 rounded text-xs font-semibold uppercase ${
-                              g.result === "win"
-                                ? "bg-emerald-500/20 text-emerald-300"
-                                : g.result === "draw"
-                                  ? "bg-slate-500/20 text-slate-300"
-                                  : "bg-rose-500/20 text-rose-300"
-                            }`}
-                          >
-                            {g.result}
-                          </span>
-                        </td>
-                        <td data-label="Accuracy" className="font-mono text-xs">
-                          {g.analyzed && g.userAccuracy != null ? (
-                            <span className="text-emerald-400 inline-flex items-center gap-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> {g.userAccuracy}%
-                            </span>
-                          ) : (
-                            <span style={{ color: "var(--muted)" }}>Click to review</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {filteredGames.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="text-center py-8 text-xs" style={{ color: "var(--muted)" }}>
+                        {smartFilter === "thrown"
+                          ? "No analyzed Thrown Wins found yet. Click 'Fast-Scan Last 20 Unanalyzed' above to detect +3/+5 games you lost."
+                          : "No games match the current filters."}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredGames.slice(0, 80).map((g) => {
+                      const isSelected = selectedGame?.id === g.id;
+                      const thrown = isThrownWin(g, 300);
+                      return (
+                        <tr
+                          key={g.id}
+                          onClick={() => {
+                            setSelectedGame(g);
+                            setOrientation(g.userColor);
+                            resetInteractiveModes();
+                            setCurrentPly(0);
+                            window.scrollTo({ top: 0, behavior: "smooth" });
+                          }}
+                          className={`cursor-pointer ${isSelected ? "bg-emerald-500/10" : ""}`}
+                        >
+                          <th className="font-mono text-xs whitespace-nowrap">
+                            {new Date(g.endTime * 1000).toLocaleDateString()}
+                          </th>
+                          <td data-label="Opponent" className="font-medium">
+                            {g.opponentName} ({g.opponentRating})
+                          </td>
+                          <td data-label="Color" className="capitalize">
+                            {g.userColor}
+                          </td>
+                          <td data-label="Opening" className="max-w-[260px] truncate" title={g.ecoName}>
+                            {g.ecoName}
+                          </td>
+                          <td data-label="Speed" className="capitalize text-xs">
+                            {g.timeClass}
+                          </td>
+                          <td data-label="Result">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`px-2 py-0.5 rounded text-xs font-semibold uppercase ${
+                                  g.result === "win"
+                                    ? "bg-emerald-500/20 text-emerald-300"
+                                    : g.result === "draw"
+                                      ? "bg-slate-500/20 text-slate-300"
+                                      : "bg-rose-500/20 text-rose-300"
+                                }`}
+                              >
+                                {g.result}
+                              </span>
+                              {thrown && (
+                                <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                  Thrown Win
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td data-label="Accuracy" className="font-mono text-xs">
+                            {g.analyzed && g.userAccuracy != null ? (
+                              <span className="text-emerald-400 inline-flex items-center gap-1">
+                                <CheckCircle2 className="w-3.5 h-3.5" /> {g.userAccuracy}%
+                              </span>
+                            ) : (
+                              <span style={{ color: "var(--muted)" }}>Click to review</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -987,7 +1642,7 @@ function GamesContent() {
             <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
                 <h2 className="text-base font-bold">
-                  Personal OpeningTree Explorer ({treeStats.totalReached} matching games)
+                  Personal OpeningTree ({treeStats.totalReached} matching games)
                 </h2>
                 <p className="text-xs" style={{ color: "var(--muted)" }}>
                   Click any move row or play moves directly on the board to see your real W/D/L percentages.
@@ -1190,7 +1845,7 @@ function GamesContent() {
         onClose={() => setQuickSaveOpen(false)}
         movesSan={boardSnapshot.plies.length > 0 ? boardSnapshot.plies : selectedGame?.movesSan.slice(0, 12) || []}
         defaultColor={selectedGame?.userColor || "white"}
-        defaultNote={activeAnalyzedPly?.coachExplanation || ""}
+        defaultNote={activeAnalyzedPly?.shortSummary || activeAnalyzedPly?.coachExplanation || ""}
         onSaved={(msg) => {
           setToast(msg);
           loadData();

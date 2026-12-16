@@ -14,6 +14,7 @@ import {
   FlipVertical2,
   GitBranch,
   Globe,
+  HelpCircle,
   Plus,
   RotateCcw,
   Save,
@@ -27,10 +28,12 @@ import type {
   PatternFamily,
   PlayerColor,
   RepertoireNode,
+  StoredGame,
 } from "@/types/chess";
 import { db, ensureSeeded, saveNodeCustomAnnotations, saveQuickPrepLine } from "@/lib/storage/db";
 import { normalizeFen, START_FEN } from "@/lib/chess/fen";
 import { exportRepertoireToPgn } from "@/lib/chess/openingGraph";
+import { computeOpeningFrequencies } from "@/lib/chess/patternMiner";
 import { parseGamePgn } from "@/lib/chess/pgn";
 import { stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
 import { formatEvalLabel } from "@/lib/chess/classifier";
@@ -38,6 +41,7 @@ import { downloadTextFile } from "@/lib/export/exporters";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { QuickSavePrepModal } from "@/components/chess/QuickSavePrepModal";
 import { ModalDialog } from "@/components/layout/ModalDialog";
+import { useChessAi } from "@/components/ai/ChessAiProvider";
 
 interface ExplorerMove {
   uci: string;
@@ -51,11 +55,15 @@ function OpeningsContent() {
   const searchParams = useSearchParams();
   const initialFamily = searchParams.get("family") || "";
   const initialFen = searchParams.get("fen") || "";
+  const { setContextState, askAi } = useChessAi();
 
+  const [username, setUsername] = useState("ssaabbbbii");
+  const [games, setGames] = useState<StoredGame[]>([]);
   const [families, setFamilies] = useState<PatternFamily[]>([]);
   const [openings, setOpenings] = useState<OpeningSummary[]>([]);
   const [nodesMap, setNodesMap] = useState<Map<string, RepertoireNode>>(new Map());
   const [selectedFamilyId, setSelectedFamilyId] = useState<string>("");
+  const [rightTab, setRightTab] = useState<"lines" | "master" | "plans">("lines");
 
   const [moveHistorySan, setMoveHistorySan] = useState<string[]>([]);
   const [customStartFen, setCustomStartFen] = useState<string | null>(null);
@@ -86,45 +94,75 @@ function OpeningsContent() {
   const [newFamSubtitle, setNewFamSubtitle] = useState("");
   const [newFamDna, setNewFamDna] = useState("");
 
-  const loadGraph = useCallback(async () => {
-    await ensureSeeded();
-    const [fams, ops, nodes] = await Promise.all([
-      db.families.toArray(),
-      db.openings.toArray(),
-      db.nodes.toArray(),
-    ]);
-    setFamilies(fams);
-    setOpenings(ops);
-    setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
+  const loadGraph = useCallback(
+    async (explicitUser?: string) => {
+      await ensureSeeded();
+      const s = await db.settings.get("singleton");
+      const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
+      setUsername(u);
 
-    setSelectedFamilyId((prev) => {
-      if (prev && fams.some((f) => f.id === prev)) return prev;
-      if (initialFamily && fams.some((f) => f.id === initialFamily)) {
-        const fam = fams.find((f) => f.id === initialFamily);
-        if (fam) setOrientation(fam.color);
-        return initialFamily;
+      const [fams, ops, nodes, userGames] = await Promise.all([
+        db.families.toArray(),
+        db.openings.toArray(),
+        db.nodes.toArray(),
+        db.games.where("username").equals(u).reverse().sortBy("endTime"),
+      ]);
+
+      const freqs = computeOpeningFrequencies(userGames, fams, ops);
+      const sortedFams = [...fams].sort(
+        (a, b) => (freqs.byFamilyId[b.id]?.games || 0) - (freqs.byFamilyId[a.id]?.games || 0)
+      );
+
+      setGames(userGames);
+      setFamilies(sortedFams);
+      setOpenings(ops);
+      setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
+
+      setSelectedFamilyId((prev) => {
+        if (prev && sortedFams.some((f) => f.id === prev)) return prev;
+        if (initialFamily && sortedFams.some((f) => f.id === initialFamily)) {
+          const fam = sortedFams.find((f) => f.id === initialFamily);
+          if (fam) setOrientation(fam.color);
+          return initialFamily;
+        }
+        if (sortedFams[0]) setOrientation(sortedFams[0].color);
+        return sortedFams[0]?.id || "";
+      });
+
+      if (initialFen) {
+        setCustomStartFen(initialFen);
       }
-      return fams[0]?.id || "";
-    });
-
-    if (initialFen) {
-      setCustomStartFen(initialFen);
-    }
-  }, [initialFamily, initialFen]);
+    },
+    [initialFamily, initialFen]
+  );
 
   useEffect(() => {
     loadGraph();
+    const onUserChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ username?: string }>).detail;
+      if (detail?.username) loadGraph(detail.username);
+    };
+    window.addEventListener("chess-os-user-changed", onUserChanged);
+    return () => window.removeEventListener("chess-os-user-changed", onUserChanged);
   }, [loadGraph]);
+
+  const frequencies = useMemo(
+    () => computeOpeningFrequencies(games, families, openings),
+    [games, families, openings]
+  );
 
   const activeFamily = useMemo(
     () => families.find((f) => f.id === selectedFamilyId) || families[0],
     [families, selectedFamilyId]
   );
 
-  const familyOpenings = useMemo(
-    () => openings.filter((o) => o.familyId === activeFamily?.id),
-    [openings, activeFamily]
-  );
+  const familyOpenings = useMemo(() => {
+    return openings
+      .filter((o) => o.familyId === activeFamily?.id)
+      .sort(
+        (a, b) => (frequencies.byOpeningId[b.id]?.games || 0) - (frequencies.byOpeningId[a.id]?.games || 0)
+      );
+  }, [openings, activeFamily, frequencies]);
 
   // Current FEN computed from start + moveHistorySan
   const boardSnapshot = useMemo(() => {
@@ -139,17 +177,28 @@ function OpeningsContent() {
     return { fen, normFen: normalizeFen(fen), lastMove };
   }, [customStartFen, moveHistorySan]);
 
+  useEffect(() => {
+    setContextState({
+      pageName: "Opening Prep",
+      username,
+      currentFen: boardSnapshot.fen,
+      currentPly: moveHistorySan.length,
+      activeGame: null,
+      activeAnalyzedPly: undefined,
+    });
+  }, [username, boardSnapshot.fen, moveHistorySan.length, setContextState]);
+
   const activeNode = nodesMap.get(boardSnapshot.normFen);
 
-  // Sync draft annotations whenever position node changes
   useEffect(() => {
     setNoteDraft(activeNode?.notes || "");
     setArrowsDraft(activeNode?.arrows || []);
     setCirclesDraft(activeNode?.circles || []);
   }, [boardSnapshot.normFen, activeNode]);
 
-  // Query Lichess Opening Explorer for current FEN
+  // Query Lichess Opening Explorer when Master Stats tab is active (or preload cleanly)
   useEffect(() => {
+    if (rightTab !== "master") return;
     let cancelled = false;
     setExplorerLoading(true);
     setExplorerNote("");
@@ -184,9 +233,8 @@ function OpeningsContent() {
     return () => {
       cancelled = true;
     };
-  }, [boardSnapshot.fen, explorerSource, lichessToken]);
+  }, [rightTab, boardSnapshot.fen, explorerSource, lichessToken]);
 
-  // Optional live Stockfish check
   useEffect(() => {
     if (!showEngine) return;
     let cancelled = false;
@@ -228,15 +276,6 @@ function OpeningsContent() {
     setOrientation(color);
   };
 
-  const handleDemonstrateTransposition = () => {
-    const latFam = families.find((f) => f.id === "black-f5-counter-gambits");
-    if (latFam) setSelectedFamilyId(latFam.id);
-    setCustomStartFen(null);
-    setMoveHistorySan(["e4", "e5", "Nf3", "Nc6", "Bc4", "f5"]);
-    setOrientation("black");
-    setToast("Loaded the Latvian ↔ Rousseau Transposition Hub! Notice both openings share this exact node.");
-  };
-
   const handleImportPgn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeFamily) return;
@@ -260,7 +299,7 @@ function OpeningsContent() {
     setImportPgnOpen(false);
     setImportPgnText("");
     setImportOpeningName("");
-    setToast(`Imported "${name}" (+${res.drillCardsAdded} FSRS drill cards).`);
+    setToast(`Imported "${name}" (+${res.drillCardsAdded} opening drill cards).`);
   };
 
   const handleCreateFamily = async (e: React.FormEvent) => {
@@ -287,35 +326,37 @@ function OpeningsContent() {
     setNewFamName("");
     setNewFamSubtitle("");
     setNewFamDna("");
-    setToast(`Created Pattern Family "${fam.name}"!`);
+    setToast(`Created Opening System "${fam.name}"!`);
   };
-
-  const allTranspositionNodes = useMemo(
-    () => [...nodesMap.values()].filter((n) => n.transpositionNames.length > 1),
-    [nodesMap]
-  );
 
   return (
     <div className="space-y-5">
       {/* Header */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">
-            Pattern-Clubbed Opening Prep &amp; Transposition Graph
-          </h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-bold tracking-tight">Opening Prep</h1>
+            <Link
+              href="/guide#openings"
+              className="p-1 rounded-full hover:bg-white/10"
+              style={{ color: "var(--muted)" }}
+              title="How Opening Prep works"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </Link>
+          </div>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-            Group related systems (Vienna + Grand Prix, Latvian ↔ Rousseau, King&apos;s Indian), draw arrows, and bridge transpositions automatically by FEN.
+            Sorted by how often <span className="font-mono text-emerald-400">{username}</span> plays each system — explore lines, transpositions, and plans.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={handleDemonstrateTransposition}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-300 text-xs font-semibold hover:bg-sky-500/25 cursor-pointer"
+            onClick={() => askAi("What is my most frequently used opening?")}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/25 cursor-pointer"
           >
-            <GitBranch className="w-3.5 h-3.5" />
-            <span>Latvian ↔ Rousseau Transposition ({allTranspositionNodes.length} hubs)</span>
+            <Sparkles className="w-3.5 h-3.5" /> Ask Chess AI
           </button>
 
           <button
@@ -324,7 +365,7 @@ function OpeningsContent() {
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
             style={{ borderColor: "var(--border)" }}
           >
-            <Plus className="w-3.5 h-3.5" /> New Family
+            <Plus className="w-3.5 h-3.5" /> New System
           </button>
 
           <button
@@ -359,10 +400,64 @@ function OpeningsContent() {
         </div>
       )}
 
-      {/* Pattern Family Tabs */}
+      {/* Auto-Detected Most Played in Your Games Strip */}
+      {frequencies.userMostPlayed.length > 0 && (
+        <section className="space-y-2">
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-bold uppercase tracking-wide" style={{ color: "var(--muted)" }}>
+              Most Played in {username}&apos;s Games
+            </div>
+            <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+              Click any opening to load on board
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {frequencies.userMostPlayed.slice(0, 4).map((op) => {
+              const winPct = (op.wins / op.games) * 100;
+              const drawPct = (op.draws / op.games) * 100;
+              const lossPct = (op.losses / op.games) * 100;
+              return (
+                <button
+                  key={`${op.userColor}-${op.ecoName}`}
+                  type="button"
+                  onClick={() => handleLoadMoves(op.sampleMoves.slice(0, 6), op.userColor)}
+                  className="text-left rounded-xl border p-3 hover:border-emerald-500/50 transition-colors cursor-pointer space-y-2"
+                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                        op.userColor === "white"
+                          ? "bg-slate-100 text-slate-900"
+                          : "bg-slate-800 text-slate-100 border border-slate-600"
+                      }`}
+                    >
+                      {op.userColor}
+                    </span>
+                    <span className="text-[11px] font-mono text-emerald-400 font-semibold">
+                      {op.games} games · {op.winRate}%
+                    </span>
+                  </div>
+                  <div className="text-xs font-semibold truncate" title={op.ecoName}>
+                    {op.ecoName}
+                  </div>
+                  <div className="h-1.5 rounded-full overflow-hidden flex bg-slate-800">
+                    <div className="bg-emerald-500" style={{ width: `${winPct}%` }} />
+                    <div className="bg-slate-400" style={{ width: `${drawPct}%` }} />
+                    <div className="bg-rose-500" style={{ width: `${lossPct}%` }} />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Pattern-Clubbed Opening Systems (Sorted by Frequency) */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {families.map((fam) => {
           const active = fam.id === activeFamily?.id;
+          const stat = frequencies.byFamilyId[fam.id];
           return (
             <button
               key={fam.id}
@@ -386,12 +481,12 @@ function OpeningsContent() {
                 >
                   {fam.color}
                 </span>
-                <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-                  {fam.openingsIncluded.length} branches
+                <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
+                  {stat?.games || 0} games · {stat?.winRate || 0}% win
                 </span>
               </div>
               <div className="text-sm font-bold mt-2">{fam.name}</div>
-              <div className="text-xs mt-0.5 line-clamp-2" style={{ color: "var(--muted)" }}>
+              <div className="text-xs mt-0.5 line-clamp-1" style={{ color: "var(--muted)" }}>
                 {fam.subtitle}
               </div>
             </button>
@@ -399,9 +494,9 @@ function OpeningsContent() {
         })}
       </div>
 
-      {/* Interactive Graph Studio */}
+      {/* Main Clean Two-Column Workspace */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        {/* Left: Board + Controls */}
+        {/* Left: Board + Controls + Frequency-Sorted Family Openings */}
         <div
           className="xl:col-span-5 rounded-2xl border p-4 space-y-3"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
@@ -413,9 +508,7 @@ function OpeningsContent() {
             lastMove={boardSnapshot.lastMove}
             arrows={arrowsDraft}
             circles={circlesDraft}
-            onMove={(mv) => {
-              setMoveHistorySan((prev) => [...prev, mv.san]);
-            }}
+            onMove={(mv) => setMoveHistorySan((prev) => [...prev, mv.san])}
             onDrawChange={(newArrows, newCircles) => {
               setArrowsDraft(newArrows);
               setCirclesDraft(newCircles);
@@ -460,7 +553,7 @@ function OpeningsContent() {
               onClick={() => setQuickSaveOpen(true)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
             >
-              <BookmarkPlus className="w-3.5 h-3.5" /> Quick-Save Line
+              <BookmarkPlus className="w-3.5 h-3.5" /> Save Line
             </button>
           </div>
 
@@ -470,356 +563,325 @@ function OpeningsContent() {
           >
             {moveHistorySan.length > 0
               ? moveHistorySan.map((m, i) => (i % 2 === 0 ? `${Math.floor(i / 2) + 1}.${m}` : m)).join(" ")
-              : "Starting Position — play moves or select a branch"}
+              : "Starting Position — play moves or select an opening below"}
           </div>
 
-          {/* Family Opening Branch Shortcuts */}
+          {/* Openings in Selected Family (Sorted by Frequency) */}
           <div className="space-y-1.5">
             <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: "var(--muted)" }}>
-              Jump to Branch in {activeFamily?.name}
+              Branches in {activeFamily?.name}
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {familyOpenings.map((op) => (
-                <button
-                  key={op.id}
-                  type="button"
-                  onClick={() => handleLoadMoves(op.startMovesSan, op.color)}
-                  className="px-2.5 py-1 rounded-lg border text-xs font-medium hover:border-emerald-500/50 cursor-pointer"
-                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                >
-                  {op.name}
-                </button>
-              ))}
+            <div className="space-y-1.5">
+              {familyOpenings.map((op) => {
+                const opStat = frequencies.byOpeningId[op.id];
+                return (
+                  <button
+                    key={op.id}
+                    type="button"
+                    onClick={() => handleLoadMoves(op.startMovesSan, op.color)}
+                    className="w-full text-left px-3 py-2 rounded-xl border text-xs hover:border-emerald-500/50 transition-colors cursor-pointer flex items-center justify-between gap-2"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                  >
+                    <span className="font-medium truncate">{op.name}</span>
+                    <span className="font-mono text-[11px] text-emerald-400 shrink-0">
+                      {opStat?.games || 0}g · {opStat?.winRate || 0}%
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
 
-        {/* Right: Transpositions, Saved Repertoire Continuations, Notes, Explorer */}
-        <div className="xl:col-span-7 space-y-4">
-          {/* Transposition & Repertoire Continuations Card */}
-          <div
-            className="rounded-2xl border p-4 space-y-3"
-            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-          >
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <GitBranch className="w-4 h-4 text-emerald-400" />
-                <h2 className="text-sm font-bold">Saved Repertoire Tree &amp; Transpositions</h2>
-              </div>
-              {activeFamily && (
-                <Link
-                  href={`/practice?family=${encodeURIComponent(activeFamily.id)}`}
-                  className="text-xs px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 inline-flex items-center gap-1"
+        {/* Right: Clean Tabbed Workspace (My Lines | Master Stats | Plans & Notes) */}
+        <div
+          className="xl:col-span-7 rounded-2xl border p-4 space-y-4 h-fit"
+          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          {/* Segmented Tabs + Quick Drill CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3" style={{ borderColor: "var(--border)" }}>
+            <div className="flex gap-1.5">
+              {(
+                [
+                  { id: "lines", label: "My Lines" },
+                  { id: "master", label: "Master Stats" },
+                  { id: "plans", label: "Plans & Notes" },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setRightTab(t.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                    rightTab === t.id
+                      ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
+                      : "hover:bg-white/5"
+                  }`}
+                  style={rightTab !== t.id ? { borderColor: "var(--border)" } : undefined}
                 >
-                  <Compass className="w-3.5 h-3.5" /> Drill This Family
-                </Link>
-              )}
+                  {t.label}
+                </button>
+              ))}
             </div>
 
-            {activeNode && activeNode.transpositionNames.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {activeNode.transpositionNames.length > 1 && (
-                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40">
-                    Transposes ↔ ({activeNode.transpositionNames.length} openings meet here!)
-                  </span>
-                )}
-                {activeNode.transpositionNames.map((name) => (
-                  <span
-                    key={name}
-                    className="px-2 py-0.5 rounded-full text-[11px] border"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                  >
-                    {name}
-                  </span>
-                ))}
-              </div>
+            {activeFamily && (
+              <Link
+                href={`/practice?tab=drills&family=${encodeURIComponent(activeFamily.id)}`}
+                className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1.5"
+              >
+                <Compass className="w-3.5 h-3.5" /> Drill This System
+              </Link>
             )}
+          </div>
 
-            {/* Next Saved Moves from this FEN */}
-            <div className="space-y-1.5">
-              <div className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-                Saved Replies from Here (click to step):
-              </div>
-              {activeNode && activeNode.edges.length > 0 ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {activeNode.edges.map((edge) => (
-                    <button
-                      key={`${edge.openingId}-${edge.uci}`}
-                      type="button"
-                      onClick={() => setMoveHistorySan((prev) => [...prev, edge.san])}
-                      className="text-left p-2.5 rounded-xl border hover:border-emerald-500/50 transition-colors cursor-pointer"
+          {/* TAB 1: MY LINES & TRANSPOSITIONS */}
+          {rightTab === "lines" && (
+            <div className="space-y-4">
+              {activeNode && activeNode.transpositionNames.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {activeNode.transpositionNames.length > 1 && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40 inline-flex items-center gap-1">
+                      <GitBranch className="w-3 h-3" /> Transposes ({activeNode.transpositionNames.length} lines meet here)
+                    </span>
+                  )}
+                  {activeNode.transpositionNames.map((name) => (
+                    <span
+                      key={name}
+                      className="px-2 py-0.5 rounded-full text-[11px] border"
                       style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-sm text-emerald-400">
-                          {edge.san}
-                        </span>
-                        <span className="text-[10px]" style={{ color: "var(--muted)" }}>
-                          {edge.openingName}
-                        </span>
-                      </div>
-                      {edge.note && (
-                        <p className="text-[11px] mt-1 line-clamp-2" style={{ color: "var(--muted)" }}>
-                          {edge.note}
-                        </p>
-                      )}
-                      {edge.tags.length > 0 && (
-                        <div className="flex flex-wrap gap-1 mt-1.5">
-                          {edge.tags.map((t) => (
-                            <span key={t} className="text-[10px] px-1.5 py-0.2 rounded bg-white/5 text-sky-300">
-                              {t}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </button>
+                      {name}
+                    </span>
                   ))}
                 </div>
-              ) : (
-                <div
-                  className="text-xs p-3 rounded-lg border"
-                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)", color: "var(--muted)" }}
-                >
-                  No saved prep moves from this exact position yet. Play a move on the board and click{" "}
-                  <strong>Quick-Save Line</strong> to add it!
-                </div>
               )}
-            </div>
 
-            {/* Position Note & Right-Click Arrows Editor */}
-            <div className="space-y-2 pt-1">
-              <div className="flex items-center justify-between text-xs">
-                <label className="font-semibold">
-                  Position Plan / Trap Note (Right-click board to draw arrows/circles)
-                </label>
-                <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-                  {arrowsDraft.length} arrows · {circlesDraft.length} circles
-                </span>
+              <div className="space-y-2">
+                <div className="text-xs font-medium" style={{ color: "var(--muted)" }}>
+                  Saved Replies from This Position (click to step):
+                </div>
+                {activeNode && activeNode.edges.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {activeNode.edges.map((edge) => (
+                      <button
+                        key={`${edge.openingId}-${edge.uci}`}
+                        type="button"
+                        onClick={() => setMoveHistorySan((prev) => [...prev, edge.san])}
+                        className="text-left p-3 rounded-xl border hover:border-emerald-500/50 transition-colors cursor-pointer"
+                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-bold text-sm text-emerald-400">
+                            {edge.san}
+                          </span>
+                          <span className="text-[10px]" style={{ color: "var(--muted)" }}>
+                            {edge.openingName}
+                          </span>
+                        </div>
+                        {edge.note && (
+                          <p className="text-[11px] mt-1 line-clamp-2" style={{ color: "var(--muted)" }}>
+                            {edge.note}
+                          </p>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    className="text-xs p-4 rounded-xl border"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)", color: "var(--muted)" }}
+                  >
+                    No saved moves from this exact position yet. Play moves on the board and click{" "}
+                    <strong>Save Line</strong> to store it.
+                  </div>
+                )}
               </div>
-              <textarea
-                rows={3}
-                value={noteDraft}
-                onChange={(e) => setNoteDraft(e.target.value)}
-                placeholder="Write strategic plan, pawn break ideas, or why a trap works..."
-                className="w-full rounded-xl border p-2.5 text-xs"
-                style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-              />
-              <div className="flex items-center justify-between gap-2">
-                <label className="flex items-center gap-2 text-xs cursor-pointer">
+
+              {/* Optional Stockfish Check */}
+              <div className="pt-2 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
                   <input
                     type="checkbox"
                     checked={showEngine}
                     onChange={(e) => setShowEngine(e.target.checked)}
                   />
                   <span className="flex items-center gap-1">
-                    <Cpu className="w-3.5 h-3.5 text-emerald-400" /> Live Stockfish Check
+                    <Cpu className="w-3.5 h-3.5 text-emerald-400" /> Show Live Stockfish 19 Eval
                   </span>
                 </label>
-                <button
-                  type="button"
-                  onClick={handleSaveNodeNotes}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
-                >
-                  <Save className="w-3.5 h-3.5" /> Save Note &amp; Arrows
-                </button>
-              </div>
-              {showEngine && engineEval && (
-                <div
-                  className="rounded-lg border p-2.5 text-xs font-mono space-y-1"
-                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                >
-                  {engineEval.lines.map((l) => (
-                    <div key={l.multipv} className="flex items-center gap-2">
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                        {formatEvalLabel(l.cpWhite, l.mateWhite)}
-                      </span>
-                      <span className="truncate">{l.pvSan.join(" ")}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Lichess Opening Explorer */}
-          <div
-            className="rounded-2xl border p-4 space-y-3"
-            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-          >
-            <div className="flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2">
-                <Globe className="w-4 h-4 text-sky-400" />
-                <h2 className="text-sm font-bold">Lichess Opening Explorer</h2>
-              </div>
-              <div className="flex items-center gap-2">
-                <select
-                  value={explorerSource}
-                  onChange={(e) => setExplorerSource(e.target.value as "masters" | "lichess")}
-                  className="rounded-lg border px-2 py-1 text-xs"
-                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                >
-                  <option value="masters">Masters Database</option>
-                  <option value="lichess">Club Rating Band (Token)</option>
-                </select>
-                {explorerSource === "lichess" && (
-                  <input
-                    type="password"
-                    value={lichessToken}
-                    onChange={(e) => setLichessToken(e.target.value)}
-                    placeholder="Optional Lichess lip_ token"
-                    className="rounded-lg border px-2 py-1 text-xs w-40"
+                {showEngine && engineEval && (
+                  <div
+                    className="rounded-lg border p-2.5 text-xs font-mono space-y-1"
                     style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                  />
+                  >
+                    {engineEval.lines.map((l) => (
+                      <div key={l.multipv} className="flex items-center gap-2">
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                          {formatEvalLabel(l.cpWhite, l.mateWhite)}
+                        </span>
+                        <span className="truncate">{l.pvSan.join(" ")}</span>
+                      </div>
+                    ))}
+                  </div>
                 )}
               </div>
             </div>
+          )}
 
-            {explorerNote && (
-              <p className="text-[11px] text-amber-300">{explorerNote}</p>
-            )}
-
-            <div className="table-wrapper">
-              <table className="chess-table">
-                <thead>
-                  <tr>
-                    <th>Move</th>
-                    <th>Games</th>
-                    <th>White / Draw / Black</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {explorerLoading ? (
-                    <tr>
-                      <td colSpan={3} className="text-center text-xs py-4" style={{ color: "var(--muted)" }}>
-                        Querying Lichess database...
-                      </td>
-                    </tr>
-                  ) : explorerMoves.length === 0 ? (
-                    <tr>
-                      <td colSpan={3} className="text-center text-xs py-4" style={{ color: "var(--muted)" }}>
-                        No master games reached this exact position.
-                      </td>
-                    </tr>
-                  ) : (
-                    explorerMoves.map((m) => {
-                      const total = m.white + m.draws + m.black;
-                      const wPct = total ? Math.round((m.white / total) * 100) : 0;
-                      const dPct = total ? Math.round((m.draws / total) * 100) : 0;
-                      const bPct = Math.max(0, 100 - wPct - dPct);
-                      return (
-                        <tr
-                          key={m.uci}
-                          onClick={() => setMoveHistorySan((prev) => [...prev, m.san])}
-                          className="cursor-pointer"
-                        >
-                          <th className="font-mono font-bold text-emerald-400">{m.san}</th>
-                          <td className="font-mono text-xs">{total.toLocaleString()}</td>
-                          <td>
-                            <div className="flex items-center gap-2">
-                              <div className="flex-1 h-2.5 rounded overflow-hidden flex min-w-[120px]">
-                                <div className="bg-slate-100" style={{ width: `${wPct}%` }} />
-                                <div className="bg-slate-400" style={{ width: `${dPct}%` }} />
-                                <div className="bg-slate-800" style={{ width: `${bPct}%` }} />
-                              </div>
-                              <span className="text-[11px] font-mono w-24 text-right" style={{ color: "var(--muted)" }}>
-                                {wPct}/{dPct}/{bPct}%
-                              </span>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
+          {/* TAB 2: MASTER STATS (Lichess Explorer) */}
+          {rightTab === "master" && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-sky-400" />
+                  <h2 className="text-sm font-bold">Lichess Opening Explorer</h2>
+                </div>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={explorerSource}
+                    onChange={(e) => setExplorerSource(e.target.value as "masters" | "lichess")}
+                    className="rounded-lg border px-2 py-1 text-xs"
+                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                  >
+                    <option value="masters">Masters Database</option>
+                    <option value="lichess">Club Rating Band (Token)</option>
+                  </select>
+                  {explorerSource === "lichess" && (
+                    <input
+                      type="password"
+                      value={lichessToken}
+                      onChange={(e) => setLichessToken(e.target.value)}
+                      placeholder="Optional Lichess token"
+                      className="rounded-lg border px-2 py-1 text-xs w-36"
+                      style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                    />
                   )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Pattern Family Comparison Card (Clubbing Explanation + Side-by-Side Benefits) */}
-      {activeFamily && (
-        <section
-          className="rounded-2xl border p-5 space-y-4"
-          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-        >
-          <div className="flex items-start justify-between gap-4 flex-wrap">
-            <div className="space-y-1 max-w-3xl">
-              <div className="text-xs font-bold uppercase tracking-wide text-emerald-400 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5" /> Pattern Family Comparison &amp; Benefits
+                </div>
               </div>
-              <h2 className="text-lg font-bold">{activeFamily.name}</h2>
-              <p className="text-sm leading-relaxed" style={{ color: "var(--muted)" }}>
-                {activeFamily.dnaSummary}
-              </p>
-            </div>
-            <Link
-              href={`/practice?family=${encodeURIComponent(activeFamily.id)}`}
-              className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center gap-1.5"
-            >
-              <span>Practice Family Mix</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
-          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div
-              className="rounded-xl border p-4 space-y-2"
-              style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-            >
-              <div className="text-xs font-bold uppercase tracking-wide text-emerald-400">
-                Shared Tactical &amp; Structural Blueprint
-              </div>
-              <ul className="space-y-1.5 text-xs list-disc pl-4 leading-relaxed">
-                {activeFamily.sharedBlueprint.map((item, i) => (
-                  <li key={i}>{item}</li>
-                ))}
-              </ul>
-            </div>
+              {explorerNote && <p className="text-[11px] text-amber-300">{explorerNote}</p>}
 
-            <div
-              className="rounded-xl border p-4 space-y-2"
-              style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-            >
-              <div className="text-xs font-bold uppercase tracking-wide text-sky-400">
-                Why Club These Openings Together?
-              </div>
-              <ul className="space-y-1.5 text-xs list-disc pl-4 leading-relaxed">
-                {activeFamily.keyBenefits.map((item, i) => (
-                  <li key={i}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          </div>
-
-          {activeFamily.comparisonRows.length > 0 && (
-            <div className="table-wrapper">
-              <table className="chess-table">
-                <thead>
-                  <tr>
-                    <th>Dimension</th>
-                    {Object.keys(activeFamily.comparisonRows[0].columns).map((col) => (
-                      <th key={col}>{col}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {activeFamily.comparisonRows.map((row) => (
-                    <tr key={row.aspect}>
-                      <th className="font-semibold text-xs">{row.aspect}</th>
-                      {Object.entries(row.columns).map(([col, val]) => (
-                        <td key={col} className="text-xs leading-relaxed">
-                          {val}
-                        </td>
-                      ))}
+              <div className="table-wrapper">
+                <table className="chess-table">
+                  <thead>
+                    <tr>
+                      <th>Move</th>
+                      <th>Games</th>
+                      <th>White / Draw / Black</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {explorerLoading ? (
+                      <tr>
+                        <td colSpan={3} className="text-center text-xs py-6" style={{ color: "var(--muted)" }}>
+                          Querying Lichess database...
+                        </td>
+                      </tr>
+                    ) : explorerMoves.length === 0 ? (
+                      <tr>
+                        <td colSpan={3} className="text-center text-xs py-6" style={{ color: "var(--muted)" }}>
+                          No master games reached this exact position.
+                        </td>
+                      </tr>
+                    ) : (
+                      explorerMoves.map((m) => {
+                        const total = m.white + m.draws + m.black;
+                        const wPct = total ? Math.round((m.white / total) * 100) : 0;
+                        const dPct = total ? Math.round((m.draws / total) * 100) : 0;
+                        const bPct = Math.max(0, 100 - wPct - dPct);
+                        return (
+                          <tr
+                            key={m.uci}
+                            onClick={() => setMoveHistorySan((prev) => [...prev, m.san])}
+                            className="cursor-pointer"
+                          >
+                            <th className="font-mono font-bold text-emerald-400">{m.san}</th>
+                            <td className="font-mono text-xs">{total.toLocaleString()}</td>
+                            <td>
+                              <div className="flex items-center gap-2">
+                                <div className="flex-1 h-2.5 rounded overflow-hidden flex min-w-[120px]">
+                                  <div className="bg-slate-100" style={{ width: `${wPct}%` }} />
+                                  <div className="bg-slate-400" style={{ width: `${dPct}%` }} />
+                                  <div className="bg-slate-800" style={{ width: `${bPct}%` }} />
+                                </div>
+                                <span className="text-[11px] font-mono w-24 text-right" style={{ color: "var(--muted)" }}>
+                                  {wPct}/{dPct}/{bPct}%
+                                </span>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
-        </section>
-      )}
+
+          {/* TAB 3: PLANS & NOTES */}
+          {rightTab === "plans" && (
+            <div className="space-y-4">
+              {/* Position Note & Right-Click Arrows */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <label className="font-semibold">
+                    Position Note (Right-click board to draw arrows/circles)
+                  </label>
+                  <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                    {arrowsDraft.length} arrows · {circlesDraft.length} circles
+                  </span>
+                </div>
+                <textarea
+                  rows={3}
+                  value={noteDraft}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  placeholder="Write strategic plan, pawn break ideas, or why a trap works..."
+                  className="w-full rounded-xl border p-2.5 text-xs"
+                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleSaveNodeNotes}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    <Save className="w-3.5 h-3.5" /> Save Note &amp; Arrows
+                  </button>
+                </div>
+              </div>
+
+              {/* Clean System Blueprint */}
+              {activeFamily && (
+                <div
+                  className="rounded-xl border p-3.5 space-y-2"
+                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="text-xs font-bold text-emerald-400">
+                      {activeFamily.name} — Core Blueprint
+                    </div>
+                    <Link
+                      href={`/practice?tab=drills&family=${encodeURIComponent(activeFamily.id)}`}
+                      className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1"
+                    >
+                      Practice <ArrowRight className="w-3 h-3" />
+                    </Link>
+                  </div>
+                  <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
+                    {activeFamily.dnaSummary}
+                  </p>
+                  <ul className="space-y-1 text-xs list-disc pl-4 leading-relaxed">
+                    {activeFamily.sharedBlueprint.map((item, i) => (
+                      <li key={i}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
 
       <QuickSavePrepModal
         open={quickSaveOpen}
@@ -838,7 +900,7 @@ function OpeningsContent() {
       <ModalDialog
         open={importPgnOpen}
         onClose={() => setImportPgnOpen(false)}
-        title="Import PGN Line into Active Pattern Family"
+        title="Import PGN Line into Active System"
       >
         <form onSubmit={handleImportPgn} className="space-y-3">
           <div>
@@ -891,19 +953,19 @@ function OpeningsContent() {
       <ModalDialog
         open={newFamilyOpen}
         onClose={() => setNewFamilyOpen(false)}
-        title="Create New Pattern Family Club"
+        title="Create New Opening System"
       >
         <form onSubmit={handleCreateFamily} className="space-y-3">
           <div>
             <label className="block text-xs font-medium mb-1" style={{ color: "var(--muted)" }}>
-              Family Name
+              System Name
             </label>
             <input
               type="text"
               required
               value={newFamName}
               onChange={(e) => setNewFamName(e.target.value)}
-              placeholder="e.g. White d4-c4 Catalan / Queen's Gambit Club"
+              placeholder="e.g. White d4-c4 Catalan / Queen's Gambit"
               className="w-full rounded-lg border px-3 py-2 text-sm"
               style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
             />
@@ -924,7 +986,7 @@ function OpeningsContent() {
           </div>
           <div>
             <label className="block text-xs font-medium mb-1" style={{ color: "var(--muted)" }}>
-              Subtitle (Openings Clubbed)
+              Openings Included
             </label>
             <input
               type="text"
@@ -937,7 +999,7 @@ function OpeningsContent() {
           </div>
           <div>
             <label className="block text-xs font-medium mb-1" style={{ color: "var(--muted)" }}>
-              Core Shared DNA / Plan
+              Core Plan
             </label>
             <textarea
               rows={3}
@@ -961,7 +1023,7 @@ function OpeningsContent() {
               type="submit"
               className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
             >
-              Create Family
+              Create System
             </button>
           </div>
         </form>
@@ -972,7 +1034,7 @@ function OpeningsContent() {
 
 export default function OpeningsPage() {
   return (
-    <Suspense fallback={<div className="p-6 text-sm">Loading Opening Prep Studio...</div>}>
+    <Suspense fallback={<div className="p-6 text-sm">Loading Opening Prep...</div>}>
       <OpeningsContent />
     </Suspense>
   );

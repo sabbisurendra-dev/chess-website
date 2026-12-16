@@ -15,7 +15,25 @@ function renderInlineFormatting(text: string): React.ReactNode[] {
   const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return tokens.map((tok, i) => {
     if (tok.startsWith("**") && tok.endsWith("**")) {
-      return <strong key={i}>{tok.slice(2, -2)}</strong>;
+      const inner = tok.slice(2, -2);
+      const subTokens = inner.split(/(`[^`]+`)/g);
+      return (
+        <strong key={i}>
+          {subTokens.map((sub, j) =>
+            sub.startsWith("`") && sub.endsWith("`") ? (
+              <code
+                key={j}
+                className="px-1 py-0.5 rounded text-xs font-mono"
+                style={{ backgroundColor: "var(--surface-2)" }}
+              >
+                {sub.slice(1, -1)}
+              </code>
+            ) : (
+              <React.Fragment key={j}>{sub}</React.Fragment>
+            )
+          )}
+        </strong>
+      );
     }
     if (tok.startsWith("`") && tok.endsWith("`")) {
       return (

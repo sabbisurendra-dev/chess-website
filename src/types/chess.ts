@@ -2,11 +2,14 @@ export type PlayerColor = "white" | "black";
 
 export type MoveClassification =
   | "brilliant"
+  | "great"
   | "best"
+  | "excellent"
   | "good"
   | "book"
   | "inaccuracy"
   | "mistake"
+  | "miss"
   | "blunder";
 
 export interface BoardArrow {
@@ -81,18 +84,36 @@ export interface StoredGame {
   movesSan: string[];
   clocksSec: number[]; // remaining seconds at each ply if [%clk] present
   analyzed?: boolean;
+  reviewDepth?: number;
   whiteAccuracy?: number;
   blackAccuracy?: number;
   userAccuracy?: number;
+  estimatedWhiteElo?: number;
+  estimatedBlackElo?: number;
+  maxUserEvalCp?: number;
+  minUserEvalCp?: number;
   counts?: {
     brilliant: number;
+    great?: number;
     best: number;
+    excellent?: number;
     good: number;
+    book?: number;
     inaccuracy: number;
     mistake: number;
+    miss?: number;
     blunder: number;
   };
   reviewMoves?: AnalyzedPly[];
+}
+
+export interface DeeperExplanation {
+  verdict: string;
+  refutationText?: string;
+  bestMoveText?: string;
+  tacticalMotifs: string[];
+  positionalNotes: string[];
+  winSwingText: string;
 }
 
 export interface AnalyzedPly {
@@ -108,9 +129,20 @@ export interface AnalyzedPly {
   bestMoveUci: string;
   bestMoveSan: string;
   pvSan: string[];
+  bestPvUci?: string[];
+  secondBestMoveUci?: string;
+  secondBestMoveSan?: string;
+  secondBestEvalCp?: number;
+  refutationPvSan?: string[];
+  refutationPvUci?: string[];
+  winProbBefore?: number;
+  winProbAfter?: number;
   cpLoss: number;
   classification: MoveClassification;
   coachExplanation: string;
+  shortSummary?: string;
+  deeperExplanation?: DeeperExplanation;
+  isForced?: boolean;
   clockRemainingSec?: number;
   phase: "opening" | "middlegame" | "endgame";
 }

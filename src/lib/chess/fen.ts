@@ -75,3 +75,44 @@ export function getMaterialBalance(fen: string): { white: number; black: number;
   }
   return { white, black, diff: white - black };
 }
+
+export function getCapturedPieces(fen: string): {
+  capturedByWhite: string[]; // black pieces captured by white, e.g. ["q", "n", "p"]
+  capturedByBlack: string[]; // white pieces captured by black
+  whiteAdv: number;
+  blackAdv: number;
+} {
+  const startCounts: Record<string, number> = { q: 1, r: 2, b: 2, n: 2, p: 8 };
+  const whiteBoard: Record<string, number> = { q: 0, r: 0, b: 0, n: 0, p: 0 };
+  const blackBoard: Record<string, number> = { q: 0, r: 0, b: 0, n: 0, p: 0 };
+
+  const board = fen.split(" ")[0] || "";
+  for (const ch of board) {
+    const lower = ch.toLowerCase();
+    if (!(lower in startCounts)) continue;
+    if (ch === ch.toUpperCase()) {
+      whiteBoard[lower]++;
+    } else {
+      blackBoard[lower]++;
+    }
+  }
+
+  const order = ["q", "r", "b", "n", "p"] as const;
+  const capturedByWhite: string[] = [];
+  const capturedByBlack: string[] = [];
+
+  for (const p of order) {
+    const missingBlack = Math.max(0, startCounts[p] - blackBoard[p]);
+    for (let i = 0; i < missingBlack; i++) capturedByWhite.push(p);
+    const missingWhite = Math.max(0, startCounts[p] - whiteBoard[p]);
+    for (let i = 0; i < missingWhite; i++) capturedByBlack.push(p);
+  }
+
+  const bal = getMaterialBalance(fen);
+  return {
+    capturedByWhite,
+    capturedByBlack,
+    whiteAdv: bal.diff > 0 ? bal.diff : 0,
+    blackAdv: bal.diff < 0 ? Math.abs(bal.diff) : 0,
+  };
+}

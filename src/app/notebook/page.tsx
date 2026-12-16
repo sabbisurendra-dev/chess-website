@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import {
+  ChevronDown,
   Download,
   Eye,
   FileArchive,
@@ -9,6 +11,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  HelpCircle,
   Plus,
   Printer,
   Save,
@@ -26,6 +29,7 @@ import {
 } from "@/lib/export/exporters";
 import { MarkdownChessRenderer } from "@/components/notebook/MarkdownChessRenderer";
 import { ModalDialog } from "@/components/layout/ModalDialog";
+import { useChessAi } from "@/components/ai/ChessAiProvider";
 
 const TREE_FOLDERS = [
   "00-dashboard",
@@ -40,18 +44,37 @@ const TREE_FOLDERS = [
   "06-notebooks",
 ] as const;
 
+const FOLDER_LABELS: Record<string, string> = {
+  "00-dashboard": "Overview",
+  "01-openings": "Openings · General",
+  "01-openings/white/family-nc3-f4-kingside-attack": "Openings · White (Nc3 + f4)",
+  "01-openings/black/family-f5-counter-gambits": "Openings · Black (...f5)",
+  "01-openings/black/family-kings-indian-complex": "Openings · King's Indian",
+  "02-middlegame-structures": "Middlegame Plans",
+  "03-tactics": "Tactics Notes",
+  "04-endgame-structures": "Endgame Guides",
+  "05-my-games-review/annotated-key-games": "Annotated Games",
+  "06-notebooks": "General Notes",
+};
+
+function friendlyFolder(folder: string): string {
+  return FOLDER_LABELS[folder] || folder;
+}
+
 export default function NotebookPage() {
+  const { setContextState } = useChessAi();
   const [notes, setNotes] = useState<NotebookEntry[]>([]);
   const [families, setFamilies] = useState<PatternFamily[]>([]);
   const [selectedNoteId, setSelectedNoteId] = useState<string>("");
   const [search, setSearch] = useState("");
-  const [viewMode, setViewMode] = useState<"split" | "edit" | "preview">("split");
+  const [viewMode, setViewMode] = useState<"preview" | "edit" | "split">("preview");
   const [titleDraft, setTitleDraft] = useState("");
   const [tagsDraft, setTagsDraft] = useState("");
   const [contentDraft, setContentDraft] = useState("");
   const [dirty, setDirty] = useState(false);
   const [toast, setToast] = useState("");
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
 
   // New note modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -60,24 +83,42 @@ export default function NotebookPage() {
   const [newTags, setNewTags] = useState("study, repertoire");
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const exportMenuRef = useRef<HTMLDivElement>(null);
 
   const loadNotebook = useCallback(async () => {
     await ensureSeeded();
-    const [allNotes, fams] = await Promise.all([
+    const [allNotes, fams, s] = await Promise.all([
       db.notes.orderBy("path").toArray(),
       db.families.toArray(),
+      db.settings.get("singleton"),
     ]);
     setNotes(allNotes);
     setFamilies(fams);
+    setContextState({
+      pageName: "Study Notes",
+      username: s?.chessComUsername || "ssaabbbbii",
+      activeGame: null,
+      activeAnalyzedPly: undefined,
+    });
     setSelectedNoteId((prev) => {
       if (prev && allNotes.some((n) => n.id === prev)) return prev;
       return allNotes[0]?.id || "";
     });
-  }, []);
+  }, [setContextState]);
 
   useEffect(() => {
     loadNotebook();
   }, [loadNotebook]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
 
   const activeNote = useMemo(
     () => notes.find((n) => n.id === selectedNoteId) || notes[0],
@@ -165,7 +206,7 @@ export default function NotebookPage() {
     setSelectedNoteId(entry.id);
     setCreateOpen(false);
     setNewTitle("");
-    setToast(`Created note at ${entry.path}`);
+    setToast(`Created "${entry.title}" in ${friendlyFolder(entry.folder)}.`);
   };
 
   const handleDeleteNote = async () => {
@@ -183,6 +224,7 @@ export default function NotebookPage() {
   };
 
   const handleExportVaultZip = async () => {
+    setExportMenuOpen(false);
     const s = await db.settings.get("singleton");
     const nodes = await db.nodes.toArray();
     await exportKnowledgeVaultZip({
@@ -191,10 +233,11 @@ export default function NotebookPage() {
       nodes,
       username: s?.chessComUsername || "ssaabbbbii",
     });
-    setToast("Downloaded Obsidian-ready Markdown Vault (.zip)!");
+    setToast("Downloaded Study Notes Vault (.zip)!");
   };
 
   const handleExportFullJson = async () => {
+    setExportMenuOpen(false);
     const [settings, fams, nodes, drillCards, personalBlunders, games] = await Promise.all([
       db.settings.get("singleton"),
       db.families.toArray(),
@@ -213,7 +256,7 @@ export default function NotebookPage() {
       personalBlunders,
       games,
     });
-    setToast("Exported complete ChessVault OS JSON backup!");
+    setToast("Exported complete Chess OS JSON backup!");
   };
 
   const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -240,66 +283,100 @@ export default function NotebookPage() {
 
   return (
     <div className="space-y-4">
-      {/* Header & Export Toolbar */}
+      {/* Header & Compact Actions */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 no-print">
         <div>
-          <h1 className="text-xl font-bold tracking-tight">Living Chess Notebook &amp; Knowledge Tree</h1>
+          <div className="flex items-center gap-2">
+            <h1 className="text-xl font-bold tracking-tight">Study Notes &amp; Backup</h1>
+            <Link
+              href="/guide#notes"
+              className="p-1 rounded-full hover:bg-white/10"
+              style={{ color: "var(--muted)" }}
+              title="How Study Notes works"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </Link>
+          </div>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-            Tree-structured Markdown vault with live chess board embeds — exportable to Obsidian ZIP, Printable Study PDF, PGN, or JSON backup.
+            Visual study cards with pinned boards from your reviews, plus 1-click backup and export.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setCreateOpen(true)}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
           >
-            <Plus className="w-3.5 h-3.5" /> New Note
+            <Plus className="w-3.5 h-3.5" /> Add Note
           </button>
-          <button
-            type="button"
-            onClick={handleExportVaultZip}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <FileArchive className="w-3.5 h-3.5 text-emerald-400" /> Export ZIP Vault
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Printer className="w-3.5 h-3.5 text-sky-400" /> Print / PDF
-          </button>
-          <button
-            type="button"
-            onClick={async () => {
-              const nodes = await db.nodes.toArray();
-              downloadTextFile(exportRepertoireToPgn(nodes), "chessvault-repertoire.pgn");
-            }}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Download className="w-3.5 h-3.5" /> Export PGN
-          </button>
-          <button
-            type="button"
-            onClick={handleExportFullJson}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Save className="w-3.5 h-3.5" /> JSON Backup
-          </button>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Upload className="w-3.5 h-3.5" /> Restore
-          </button>
+
+          <div className="relative" ref={exportMenuRef}>
+            <button
+              type="button"
+              onClick={() => setExportMenuOpen((o) => !o)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
+              style={{ borderColor: "var(--border)" }}
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Export / Backup</span>
+              <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+            </button>
+
+            {exportMenuOpen && (
+              <div
+                className="absolute right-0 mt-1.5 w-52 rounded-xl border shadow-2xl p-1.5 z-30 space-y-0.5"
+                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={handleExportFullJson}
+                  className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5 text-emerald-400" /> Full JSON Backup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    fileInputRef.current?.click();
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5 text-sky-400" /> Restore JSON Backup
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setExportMenuOpen(false);
+                    const nodes = await db.nodes.toArray();
+                    downloadTextFile(exportRepertoireToPgn(nodes), "chess-os-repertoire.pgn");
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export Repertoire PGN
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportVaultZip}
+                  className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <FileArchive className="w-3.5 h-3.5 text-amber-400" /> Export Markdown ZIP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExportMenuOpen(false);
+                    window.print();
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg text-xs hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" /> Print / Save PDF
+                </button>
+              </div>
+            )}
+          </div>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -319,9 +396,9 @@ export default function NotebookPage() {
         </div>
       )}
 
-      {/* Main Tree + Editor/Preview Grid */}
+      {/* Main Folder Tree + Visual Note Card */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* Tree Explorer Sidebar */}
+        {/* Clean Folder Sidebar */}
         <aside
           className="lg:col-span-4 xl:col-span-3 rounded-2xl border p-3 space-y-3 h-fit lg:max-h-[78dvh] overflow-y-auto scroller no-print"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
@@ -332,14 +409,15 @@ export default function NotebookPage() {
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search notes & tags..."
+              placeholder="Search study notes..."
               className="w-full pl-8 pr-3 py-1.5 rounded-lg border text-xs"
               style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
             />
           </div>
 
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             {[...groupedByFolder.entries()].map(([folder, folderNotes]) => {
+              if (folderNotes.length === 0 && search.trim()) return null;
               const isCollapsed = collapsedFolders.has(folder);
               return (
                 <div key={folder} className="space-y-0.5">
@@ -353,7 +431,7 @@ export default function NotebookPage() {
                         return next;
                       })
                     }
-                    className="w-full flex items-center justify-between px-2 py-1 rounded text-[11px] font-semibold hover:bg-white/5 cursor-pointer text-left"
+                    className="w-full flex items-center justify-between px-2 py-1.5 rounded text-xs font-semibold hover:bg-white/5 cursor-pointer text-left"
                     style={{ color: "var(--muted)" }}
                   >
                     <span className="flex items-center gap-1.5 truncate">
@@ -362,7 +440,7 @@ export default function NotebookPage() {
                       ) : (
                         <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                       )}
-                      <span className="truncate font-mono">{folder}</span>
+                      <span className="truncate">{friendlyFolder(folder)}</span>
                     </span>
                     <span className="font-mono text-[10px]">{folderNotes.length}</span>
                   </button>
@@ -395,21 +473,24 @@ export default function NotebookPage() {
           </div>
         </aside>
 
-        {/* Note Editor + Live Chess Embed Preview */}
+        {/* Note Viewer / Editor */}
         <div
           className="lg:col-span-8 xl:col-span-9 rounded-2xl border p-4 sm:p-5 space-y-4 print-only-clean"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
         >
           {!activeNote ? (
             <div className="text-sm text-center py-12" style={{ color: "var(--muted)" }}>
-              Select or create a note from the Knowledge Tree.
+              Select or add a study note on the left.
             </div>
           ) : (
             <>
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b no-print" style={{ borderColor: "var(--border)" }}>
-                <div className="flex-1 min-w-0 space-y-1.5">
-                  <div className="text-[11px] font-mono" style={{ color: "var(--muted)" }}>
-                    {activeNote.path}
+              <div
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b no-print"
+                style={{ borderColor: "var(--border)" }}
+              >
+                <div className="flex-1 min-w-0 space-y-1">
+                  <div className="text-[11px] font-medium" style={{ color: "var(--muted)" }}>
+                    {friendlyFolder(activeNote.folder)}
                   </div>
                   <input
                     type="text"
@@ -427,8 +508,8 @@ export default function NotebookPage() {
                       setTagsDraft(e.target.value);
                       setDirty(true);
                     }}
-                    placeholder="Comma-separated tags..."
-                    className="w-full text-xs font-mono bg-transparent outline-none"
+                    placeholder="Tags (comma-separated)..."
+                    className="w-full text-xs bg-transparent outline-none"
                     style={{ color: "var(--muted)" }}
                   />
                 </div>
@@ -437,9 +518,9 @@ export default function NotebookPage() {
                   <div className="flex rounded-lg border overflow-hidden" style={{ borderColor: "var(--border)" }}>
                     {(
                       [
-                        { id: "split", label: "Split" },
-                        { id: "edit", label: "Markdown", icon: FileCode2 },
-                        { id: "preview", label: "Preview", icon: Eye },
+                        { id: "preview", label: "Read", icon: Eye },
+                        { id: "edit", label: "Edit", icon: FileCode2 },
+                        { id: "split", label: "Side-by-Side", icon: FileText },
                       ] as const
                     ).map((vm) => (
                       <button
@@ -461,11 +542,11 @@ export default function NotebookPage() {
                     className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
                       dirty
                         ? "bg-emerald-600 hover:bg-emerald-500 text-white"
-                        : "border hover:bg-white/5"
+                        : "border opacity-75 hover:opacity-100"
                     }`}
                     style={!dirty ? { borderColor: "var(--border)" } : undefined}
                   >
-                    <Save className="w-3.5 h-3.5" /> {dirty ? "Save*" : "Saved"}
+                    <Save className="w-3.5 h-3.5" /> {dirty ? "Save Changes" : "All Saved"}
                   </button>
 
                   <button
@@ -480,38 +561,40 @@ export default function NotebookPage() {
                 </div>
               </div>
 
-              {/* Quick-Insert Embed Toolbar */}
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] no-print">
-                <span style={{ color: "var(--muted)" }}>Insert Chess Widget:</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    insertSnippet("[[fen:rnbqkbnr/pppp1ppp/8/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR b KQkq - 0 3]]")
-                  }
-                  className="px-2 py-1 rounded border hover:bg-white/5 cursor-pointer"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  + FEN Board
-                </button>
-                <button
-                  type="button"
-                  onClick={() => insertSnippet("[[family:white-nc3-f4-attack]]")}
-                  className="px-2 py-1 rounded border hover:bg-white/5 cursor-pointer"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  + Pattern Family Card
-                </button>
-                <button
-                  type="button"
-                  onClick={() => insertSnippet("[[line:vienna-gambit]]")}
-                  className="px-2 py-1 rounded border hover:bg-white/5 cursor-pointer"
-                  style={{ borderColor: "var(--border)" }}
-                >
-                  + Opening Drill Link
-                </button>
-              </div>
+              {/* Quick-Insert Embed Toolbar (only shown when editing) */}
+              {viewMode !== "preview" && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] no-print">
+                  <span style={{ color: "var(--muted)" }}>Insert Chess Board:</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      insertSnippet("[[fen:rnbqkbnr/pppp1ppp/8/4p3/4PP2/2N5/PPPP2PP/R1BQKBNR b KQkq - 0 3]]")
+                    }
+                    className="px-2 py-1 rounded border hover:bg-white/5 cursor-pointer"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    + Position Board
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => insertSnippet("[[family:white-nc3-f4-attack]]")}
+                    className="px-2 py-1 rounded border hover:bg-white/5 cursor-pointer"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    + Opening System Card
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => insertSnippet("[[line:vienna-gambit]]")}
+                    className="px-2 py-1 rounded border hover:bg-white/5 cursor-pointer"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    + Opening Drill Link
+                  </button>
+                </div>
+              )}
 
-              {/* Split Editor & Live Preview */}
+              {/* Read / Edit / Side-by-Side */}
               <div
                 className={`grid gap-4 ${
                   viewMode === "split" ? "grid-cols-1 xl:grid-cols-2" : "grid-cols-1"
@@ -532,7 +615,7 @@ export default function NotebookPage() {
 
                 {viewMode !== "edit" && (
                   <div
-                    className="rounded-xl border p-4 max-h-[65dvh] overflow-y-auto scroller print-only-clean"
+                    className="rounded-xl border p-4 max-h-[68dvh] overflow-y-auto scroller print-only-clean"
                     style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                   >
                     <MarkdownChessRenderer markdown={contentDraft} families={families} />
@@ -544,21 +627,21 @@ export default function NotebookPage() {
         </div>
       </div>
 
-      <ModalDialog open={createOpen} onClose={() => setCreateOpen(false)} title="Create New Knowledge Note">
+      <ModalDialog open={createOpen} onClose={() => setCreateOpen(false)} title="Add Study Note">
         <form onSubmit={handleCreateNote} className="space-y-3">
           <div>
             <label className="block text-xs font-medium mb-1" style={{ color: "var(--muted)" }}>
-              Knowledge Tree Folder
+              Folder
             </label>
             <select
               value={newFolder}
               onChange={(e) => setNewFolder(e.target.value)}
-              className="w-full rounded-lg border px-3 py-2 text-xs font-mono"
+              className="w-full rounded-lg border px-3 py-2 text-xs"
               style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
             >
               {TREE_FOLDERS.map((f) => (
                 <option key={f} value={f}>
-                  {f}/
+                  {friendlyFolder(f)}
                 </option>
               ))}
             </select>
@@ -587,7 +670,7 @@ export default function NotebookPage() {
               type="text"
               value={newTags}
               onChange={(e) => setNewTags(e.target.value)}
-              className="w-full rounded-lg border px-3 py-2 text-xs font-mono"
+              className="w-full rounded-lg border px-3 py-2 text-xs"
               style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
             />
           </div>

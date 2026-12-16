@@ -4,33 +4,47 @@ import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  BookOpen,
   Compass,
-  Crosshair,
-  Crown,
   FileText,
   GitBranch,
+  HelpCircle,
   LayoutDashboard,
   Menu,
   Moon,
-  Palette,
   RefreshCw,
   Sun,
   Swords,
   X,
 } from "lucide-react";
 import { db, ensureSeeded } from "@/lib/storage/db";
+import { ChessAiProvider } from "@/components/ai/ChessAiProvider";
+import { ChessAiDrawer } from "@/components/ai/ChessAiDrawer";
 
 const NAV_ITEMS = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/games", label: "Games & Review", icon: Swords },
   { href: "/openings", label: "Opening Prep", icon: GitBranch },
-  { href: "/practice", label: "Opening Practice", icon: Compass },
-  { href: "/knowledge", label: "Knowledge Center", icon: BookOpen },
-  { href: "/tactics", label: "Tactics Practice", icon: Crosshair },
-  { href: "/endgames", label: "Endgame Lab", icon: Crown },
-  { href: "/notebook", label: "Chess Notebook", icon: FileText },
+  { href: "/practice", label: "Practice & Learn", icon: Compass },
+  { href: "/notebook", label: "Study Notes", icon: FileText },
 ];
+
+const BOARD_SWATCHES: Record<"brown" | "slate" | "green", [string, string]> = {
+  brown: ["#f0d9b5", "#b58863"],
+  slate: ["#dee3e6", "#8ca2ad"],
+  green: ["#eeeed2", "#769656"],
+};
+
+function BoardSwatch({ palette }: { palette: "brown" | "slate" | "green" }) {
+  const [light, dark] = BOARD_SWATCHES[palette];
+  return (
+    <span className="w-3.5 h-3.5 rounded-[3px] overflow-hidden grid grid-cols-2 grid-rows-2 border border-white/20 shrink-0">
+      <span style={{ backgroundColor: light }} />
+      <span style={{ backgroundColor: dark }} />
+      <span style={{ backgroundColor: dark }} />
+      <span style={{ backgroundColor: light }} />
+    </span>
+  );
+}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -40,9 +54,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [boardTheme, setBoardTheme] = useState<"brown" | "slate" | "green">("brown");
   const [dueCount, setDueCount] = useState(0);
 
+  const applyHtmlTheme = (t: "dark" | "light" | "system", b: "brown" | "slate" | "green") => {
+    const html = document.documentElement;
+    if (t === "system") {
+      html.removeAttribute("data-theme");
+    } else {
+      html.setAttribute("data-theme", t);
+    }
+    html.setAttribute("data-board", b);
+  };
+
   useEffect(() => {
     let mounted = true;
-    (async () => {
+    const loadShell = async () => {
       await ensureSeeded();
       const s = await db.settings.get("singleton");
       const nowIso = new Date().toISOString();
@@ -55,21 +79,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         applyHtmlTheme(s.theme || "dark", s.boardTheme || "brown");
       }
       setDueCount(due);
-    })();
+    };
+
+    loadShell();
+
+    const onUserChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ username?: string }>).detail;
+      if (detail?.username) {
+        setUsername(detail.username.toLowerCase());
+      }
+    };
+    window.addEventListener("chess-os-user-changed", onUserChanged);
     return () => {
       mounted = false;
+      window.removeEventListener("chess-os-user-changed", onUserChanged);
     };
   }, [pathname]);
-
-  const applyHtmlTheme = (t: "dark" | "light" | "system", b: "brown" | "slate" | "green") => {
-    const html = document.documentElement;
-    if (t === "system") {
-      html.removeAttribute("data-theme");
-    } else {
-      html.setAttribute("data-theme", t);
-    }
-    html.setAttribute("data-board", b);
-  };
 
   const cycleTheme = async () => {
     const order: ("dark" | "light" | "system")[] = ["dark", "light", "system"];
@@ -87,6 +112,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     await db.settings.update("singleton", { boardTheme: next }).catch(() => {});
   };
 
+  const isNavActive = (href: string) => {
+    if (href === "/") return pathname === "/";
+    if (href === "/practice") {
+      return (
+        pathname === "/practice" ||
+        pathname === "/tactics" ||
+        pathname === "/endgames" ||
+        pathname === "/knowledge"
+      );
+    }
+    return pathname === href || pathname.startsWith(`${href}/`);
+  };
+
   const sidebarContent = (
     <div className="flex flex-col h-full justify-between">
       <div>
@@ -99,7 +137,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               ♞
             </div>
             <div>
-              <div className="text-sm font-bold tracking-tight leading-none">ChessVault OS</div>
+              <div className="text-sm font-bold tracking-tight leading-none">Chess OS</div>
               <div className="text-[11px] mt-1" style={{ color: "var(--muted)" }}>
                 Knowledge · Prep · Coach
               </div>
@@ -129,8 +167,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <nav className="px-2.5 space-y-0.5" aria-label="Primary navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active =
-              item.href === "/" ? pathname === "/" : pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const active = isNavActive(item.href);
             return (
               <Link
                 key={item.href}
@@ -158,6 +195,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </div>
 
       <div className="p-3 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+        <Link
+          href="/guide"
+          onClick={() => setMobileOpen(false)}
+          className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+            pathname === "/guide"
+              ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/30"
+              : "hover:bg-white/5"
+          }`}
+          style={pathname !== "/guide" ? { borderColor: "var(--border)" } : undefined}
+        >
+          <HelpCircle className="w-3.5 h-3.5 text-emerald-400" />
+          <span>How to Use</span>
+        </Link>
+
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
@@ -174,75 +225,78 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             onClick={cycleBoard}
             className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
             style={{ borderColor: "var(--border)" }}
-            title="Switch board palette"
+            title="Switch board palette (Brown / Slate / Green)"
           >
-            <Palette className="w-3.5 h-3.5" />
+            <BoardSwatch palette={boardTheme} />
             <span className="capitalize">{boardTheme}</span>
           </button>
         </div>
         <div className="text-[11px] text-center" style={{ color: "var(--muted)" }}>
-          Stockfish 19 WASM · FSRS · Syzygy
+          Free Local Engine · Stockfish 19
         </div>
       </div>
     </div>
   );
 
   return (
-    <div className="min-h-dvh flex flex-col lg:flex-row">
-      {/* Desktop Sidebar */}
-      <aside
-        className="hidden lg:block w-64 shrink-0 border-r sticky top-0 h-dvh overflow-y-auto scroller no-print"
-        style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-      >
-        {sidebarContent}
-      </aside>
-
-      {/* Mobile Header */}
-      <header
-        className="lg:hidden flex items-center justify-between px-4 py-3 border-b sticky top-0 z-30 no-print"
-        style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-      >
-        <Link href="/" className="flex items-center gap-2 font-bold text-sm">
-          <span className="w-7 h-7 rounded-md bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
-            ♞
-          </span>
-          <span>ChessVault OS</span>
-        </Link>
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-mono px-2 py-1 rounded bg-emerald-500/15 text-emerald-300">
-            {username}
-          </span>
-          <button
-            type="button"
-            onClick={() => setMobileOpen(!mobileOpen)}
-            aria-label="Toggle navigation menu"
-            className="p-2 rounded-lg border cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            {mobileOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
-          </button>
-        </div>
-      </header>
-
-      {/* Mobile Drawer */}
-      {mobileOpen && (
-        <div
-          className="lg:hidden fixed inset-0 z-40 flex no-print"
-          style={{ backgroundColor: "rgba(0,0,0,0.6)" }}
-          onClick={() => setMobileOpen(false)}
+    <ChessAiProvider>
+      <div className="min-h-dvh flex flex-col lg:flex-row">
+        {/* Desktop Sidebar */}
+        <aside
+          className="hidden lg:block w-64 shrink-0 border-r sticky top-0 h-dvh overflow-y-auto scroller no-print"
+          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
         >
-          <div
-            className="w-68 h-full border-r overflow-y-auto"
-            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {sidebarContent}
-          </div>
-        </div>
-      )}
+          {sidebarContent}
+        </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 min-w-0 p-4 md:p-6 max-w-[1600px] w-full mx-auto">{children}</main>
-    </div>
+        {/* Mobile Header */}
+        <header
+          className="lg:hidden flex items-center justify-between px-4 py-3 border-b sticky top-0 z-30 no-print"
+          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <Link href="/" className="flex items-center gap-2 font-bold text-sm">
+            <span className="w-7 h-7 rounded-md bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400">
+              ♞
+            </span>
+            <span>Chess OS</span>
+          </Link>
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-mono px-2 py-1 rounded bg-emerald-500/15 text-emerald-300">
+              {username}
+            </span>
+            <button
+              type="button"
+              onClick={() => setMobileOpen(!mobileOpen)}
+              aria-label="Toggle navigation menu"
+              className="p-2 rounded-lg border cursor-pointer"
+              style={{ borderColor: "var(--border)" }}
+            >
+              {mobileOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        {/* Mobile Drawer */}
+        {mobileOpen && (
+          <div
+            className="lg:hidden fixed inset-0 z-40 flex no-print"
+            style={{ backgroundColor: "rgba(0,0,0,0.6)" }}
+            onClick={() => setMobileOpen(false)}
+          >
+            <div
+              className="w-68 h-full border-r overflow-y-auto"
+              style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {sidebarContent}
+            </div>
+          </div>
+        )}
+
+        {/* Main Content */}
+        <main className="flex-1 min-w-0 p-4 pb-20 md:p-6 md:pb-20 max-w-[1600px] w-full mx-auto">{children}</main>
+      </div>
+      <ChessAiDrawer />
+    </ChessAiProvider>
   );
 }

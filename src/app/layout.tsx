@@ -16,9 +16,9 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "ChessVault OS — Knowledge Center, Game Review & Opening Prep (ssaabbbbii)",
+  title: "Chess OS — Knowledge · Prep · Coach",
   description:
-    "Personal chess knowledge OS powered by Chess.com sync, unlimited Stockfish WASM game review, pattern-clubbed transposition opening prep, FSRS drills, tactics, endgames, and living Markdown notebook.",
+    "Free Chess.com game review powered by Stockfish 19 in your browser, frequency-sorted opening prep, rating-adaptive tactics, endgames, and local Chess AI.",
 };
 
 export default function RootLayout({

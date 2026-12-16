@@ -14,7 +14,7 @@ export const SEED_NOTEBOOK_ENTRIES: NotebookEntry[] = [
     updatedAt: NOW,
     content: `# Chess Improvement Roadmap — \`ssaabbbbii\`
 
-Welcome to your living **ChessVault OS** notebook. Every game synced from Chess.com, every opening pattern family, every tactical blunder, and every endgame concept links back here.
+Welcome to your **Chess OS** Study Notes. Every game synced from Chess.com, every opening system, every tactical blunder, and every endgame concept links back here.
 
 ## Core Priorities
 1. **Unify White \`1.e4\` under the \`Nc3 + f4\` Battering Ram:**
@@ -24,7 +24,7 @@ Welcome to your living **ChessVault OS** notebook. Every game synced from Chess.
 3. **Neutralize \`1.d4\` & Flanks with the King's Indian Shell:**
    Play \`...Nf6, ...g6, ...Bg7, ...d6, ...O-O\` uniformly against \`1.d4\`, London \`2.Bf4\`, \`1.c4\`, and \`1.b4\`.
 4. **Convert Games Using Your Personal Blunder Bank + Rook Endgames:**
-   Every Stockfish-reviewed mistake from your Chess.com games becomes a drill card in \`/tactics\`.
+   Every Stockfish-reviewed mistake from your Chess.com games becomes a drill card in **Practice & Learn → Tactics**.
 
 [[family:white-nc3-f4-attack]]
 `,

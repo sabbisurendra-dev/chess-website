@@ -1,13 +1,20 @@
 import { Chess } from "chess.js";
 import type {
   AnalyzedPly,
+  MoveClassification,
   PersonalBlunderPuzzle,
   PlayerColor,
   RepertoireNode,
   StoredGame,
 } from "@/types/chess";
-import { classifyMove, computeAccuracyFromWinDrops, cpToWinProb, mateToCp } from "./classifier";
+import {
+  classifyMove,
+  computeAccuracyFromWinDrops,
+  estimateGameElo,
+  mateToCp,
+} from "./classifier";
 import { generateCoachExplanation, inferTacticalMotif } from "./coach";
+import { isStandardBookPosition } from "./ecoBook";
 import { detectPhase, getMaterialBalance, getTurnFromFen, normalizeFen } from "./fen";
 import { uciToMoveObj } from "./pgn";
 
@@ -28,6 +35,8 @@ export interface PositionEvalResult {
   lines: EngineLine[];
 }
 
+const PIECE_VALS: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
+
 function uciLineToSan(fen: string, uciMoves: string[]): string[] {
   const out: string[] = [];
   try {
@@ -44,61 +53,188 @@ function uciLineToSan(fen: string, uciMoves: string[]): string[] {
   return out;
 }
 
+function createStockfishWorker(): Promise<Worker> {
+  return new Promise<Worker>((resolve, reject) => {
+    if (typeof window === "undefined") {
+      reject(new Error("Stockfish WASM runs only in the browser."));
+      return;
+    }
+    const w = new Worker("/engine/stockfish.js");
+    let sawUci = false;
+
+    const timeout = setTimeout(() => {
+      try {
+        w.terminate();
+      } catch {}
+      reject(new Error("Stockfish WASM handshake timed out."));
+    }, 15000);
+
+    const onMsg = (ev: MessageEvent<string>) => {
+      const line = String(ev.data || "");
+      if (line.includes("uciok") && !sawUci) {
+        sawUci = true;
+        w.postMessage("isready");
+      } else if (line.includes("readyok")) {
+        clearTimeout(timeout);
+        w.removeEventListener("message", onMsg);
+        resolve(w);
+      }
+    };
+
+    w.addEventListener("message", onMsg);
+    w.addEventListener("error", (err) => {
+      clearTimeout(timeout);
+      reject(new Error(`Stockfish Worker error: ${err.message || "unknown"}`));
+    });
+    w.postMessage("uci");
+  });
+}
+
+function runWorkerEval(
+  worker: Worker,
+  fen: string,
+  options: {
+    depth: number;
+    multiPv: number;
+    skillLevel?: number;
+    timeoutMs?: number;
+    onProgress?: (res: PositionEvalResult) => void;
+    registerAbort?: (fn: () => void) => void;
+  }
+): Promise<PositionEvalResult> {
+  const { depth, multiPv, skillLevel = 20, timeoutMs = 15000, onProgress, registerAbort } = options;
+  const sideToMove = getTurnFromFen(fen);
+  const sign = sideToMove === "white" ? 1 : -1;
+
+  return new Promise<PositionEvalResult>((resolve, reject) => {
+    const linesByPv = new Map<number, EngineLine>();
+    let finished = false;
+    let lastDepthEmitted = 0;
+
+    const cleanup = () => {
+      worker.removeEventListener("message", onMsg);
+      clearTimeout(timer);
+    };
+
+    const buildResult = (bestMoveUci: string): PositionEvalResult => {
+      const sorted = [...linesByPv.values()].sort((a, b) => a.multipv - b.multipv);
+      const topUci = bestMoveUci && bestMoveUci !== "(none)" ? bestMoveUci : sorted[0]?.pvUci[0] || "";
+      const topSan = topUci ? uciLineToSan(fen, [topUci])[0] || topUci : "";
+      const topDepth = sorted[0]?.depth || depth;
+      return {
+        fen,
+        depth: topDepth,
+        bestMoveUci: topUci,
+        bestMoveSan: topSan,
+        lines: sorted,
+      };
+    };
+
+    const abortFn = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        worker.postMessage("stop");
+      } catch {}
+      cleanup();
+      resolve(buildResult(linesByPv.get(1)?.pvUci[0] || ""));
+    };
+    registerAbort?.(abortFn);
+
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      try {
+        worker.postMessage("stop");
+      } catch {}
+      cleanup();
+      resolve(buildResult(linesByPv.get(1)?.pvUci[0] || ""));
+    }, timeoutMs);
+
+    const onMsg = (ev: MessageEvent<string>) => {
+      if (finished) return;
+      const raw = String(ev.data || "").trim();
+
+      if (raw.startsWith("info ") && raw.includes(" pv ")) {
+        const depthMatch = /\bdepth (\d+)/.exec(raw);
+        const pvNumMatch = /\bmultipv (\d+)/.exec(raw);
+        const cpMatch = /\bscore cp (-?\d+)/.exec(raw);
+        const mateMatch = /\bscore mate (-?\d+)/.exec(raw);
+        const pvSplit = raw.split(/\bpv\s+/);
+        if (!depthMatch || pvSplit.length < 2) return;
+
+        const curDepth = Number(depthMatch[1]);
+        const pvNum = pvNumMatch ? Number(pvNumMatch[1]) : 1;
+        const pvUci = pvSplit[1].trim().split(/\s+/).slice(0, 8);
+
+        let cpWhite = 0;
+        let mateWhite: number | null = null;
+        if (mateMatch) {
+          const m = Number(mateMatch[1]) * sign;
+          mateWhite = m;
+          cpWhite = mateToCp(m);
+        } else if (cpMatch) {
+          cpWhite = Number(cpMatch[1]) * sign;
+        }
+
+        const existing = linesByPv.get(pvNum);
+        if (!existing || curDepth >= existing.depth) {
+          linesByPv.set(pvNum, {
+            multipv: pvNum,
+            depth: curDepth,
+            cpWhite,
+            mateWhite,
+            pvUci,
+            pvSan: uciLineToSan(fen, pvUci),
+          });
+        }
+
+        if (onProgress && pvNum === 1 && curDepth > lastDepthEmitted && curDepth >= 6) {
+          lastDepthEmitted = curDepth;
+          onProgress(buildResult(pvUci[0] || ""));
+        }
+      } else if (raw.startsWith("bestmove ")) {
+        finished = true;
+        cleanup();
+        const best = raw.split(/\s+/)[1] || "";
+        resolve(buildResult(best));
+      }
+    };
+
+    try {
+      worker.addEventListener("message", onMsg);
+      worker.postMessage(`setoption name MultiPV value ${multiPv}`);
+      worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
+      worker.postMessage(`position fen ${fen}`);
+      worker.postMessage(`go depth ${depth}`);
+    } catch (err) {
+      finished = true;
+      cleanup();
+      reject(err);
+    }
+  });
+}
+
 class StockfishController {
   private worker: Worker | null = null;
-  private ready = false;
-  private initPromise: Promise<void> | null = null;
+  private initPromise: Promise<Worker> | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private currentAbort: (() => void) | null = null;
 
   private async ensureReady(): Promise<Worker> {
-    if (typeof window === "undefined") {
-      throw new Error("Stockfish WASM runs only in the browser.");
-    }
-    if (this.worker && this.ready) return this.worker;
-    if (this.initPromise) {
-      await this.initPromise;
-      return this.worker!;
-    }
+    if (this.worker) return this.worker;
+    if (this.initPromise) return this.initPromise;
 
-    this.initPromise = new Promise<void>((resolve, reject) => {
-      try {
-        const w = new Worker("/engine/stockfish.js");
+    this.initPromise = createStockfishWorker()
+      .then((w) => {
         this.worker = w;
-        let sawUci = false;
-
-        const timeout = setTimeout(() => {
-          reject(new Error("Stockfish WASM handshake timed out."));
-        }, 15000);
-
-        const onMsg = (ev: MessageEvent<string>) => {
-          const line = String(ev.data || "");
-          if (line.includes("uciok") && !sawUci) {
-            sawUci = true;
-            w.postMessage("isready");
-          } else if (line.includes("readyok")) {
-            clearTimeout(timeout);
-            w.removeEventListener("message", onMsg);
-            this.ready = true;
-            resolve();
-          }
-        };
-
-        w.addEventListener("message", onMsg);
-        w.addEventListener("error", (err) => {
-          clearTimeout(timeout);
-          this.ready = false;
-          reject(new Error(`Stockfish Worker error: ${err.message || "unknown"}`));
-        });
-
-        w.postMessage("uci");
-      } catch (err) {
-        reject(err);
-      }
-    });
-
-    await this.initPromise;
-    return this.worker!;
+        return w;
+      })
+      .catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    return this.initPromise;
   }
 
   public stopCurrent() {
@@ -117,123 +253,24 @@ class StockfishController {
       onProgress?: (res: PositionEvalResult) => void;
     }
   ): Promise<PositionEvalResult> {
-    const depth = options?.depth ?? 13;
+    const depth = options?.depth ?? 14;
     const multiPv = options?.multiPv ?? 3;
     const skillLevel = options?.skillLevel ?? 20;
 
-    // Serialize engine searches cleanly while stopping any superseded UI search
     this.stopCurrent();
 
     const task = this.queue.then(async () => {
       const worker = await this.ensureReady();
-      const sideToMove = getTurnFromFen(fen);
-      const sign = sideToMove === "white" ? 1 : -1;
-
-      return new Promise<PositionEvalResult>((resolve, reject) => {
-        const linesByPv = new Map<number, EngineLine>();
-        let finished = false;
-        let lastDepthEmitted = 0;
-
-        const cleanup = () => {
-          worker.removeEventListener("message", onMsg);
-          clearTimeout(timer);
-          if (this.currentAbort === abortFn) {
-            this.currentAbort = null;
-          }
-        };
-
-        const buildResult = (bestMoveUci: string): PositionEvalResult => {
-          const sorted = [...linesByPv.values()].sort((a, b) => a.multipv - b.multipv);
-          const topUci = bestMoveUci && bestMoveUci !== "(none)" ? bestMoveUci : sorted[0]?.pvUci[0] || "";
-          const topSan = topUci ? uciLineToSan(fen, [topUci])[0] || topUci : "";
-          const topDepth = sorted[0]?.depth || depth;
-          return {
-            fen,
-            depth: topDepth,
-            bestMoveUci: topUci,
-            bestMoveSan: topSan,
-            lines: sorted,
-          };
-        };
-
-        const abortFn = () => {
-          if (finished) return;
-          finished = true;
-          worker.postMessage("stop");
-          cleanup();
-          resolve(buildResult(linesByPv.get(1)?.pvUci[0] || ""));
-        };
-        this.currentAbort = abortFn;
-
-        const timer = setTimeout(() => {
-          if (finished) return;
-          finished = true;
-          worker.postMessage("stop");
-          cleanup();
-          resolve(buildResult(linesByPv.get(1)?.pvUci[0] || ""));
-        }, 12000);
-
-        const onMsg = (ev: MessageEvent<string>) => {
-          if (finished) return;
-          const raw = String(ev.data || "").trim();
-
-          if (raw.startsWith("info ") && raw.includes(" pv ")) {
-            const depthMatch = /\bdepth (\d+)/.exec(raw);
-            const pvNumMatch = /\bmultipv (\d+)/.exec(raw);
-            const cpMatch = /\bscore cp (-?\d+)/.exec(raw);
-            const mateMatch = /\bscore mate (-?\d+)/.exec(raw);
-            const pvSplit = raw.split(/\bpv\s+/);
-            if (!depthMatch || pvSplit.length < 2) return;
-
-            const curDepth = Number(depthMatch[1]);
-            const pvNum = pvNumMatch ? Number(pvNumMatch[1]) : 1;
-            const pvUci = pvSplit[1].trim().split(/\s+/).slice(0, 8);
-
-            let cpWhite = 0;
-            let mateWhite: number | null = null;
-            if (mateMatch) {
-              const m = Number(mateMatch[1]) * sign;
-              mateWhite = m;
-              cpWhite = mateToCp(m);
-            } else if (cpMatch) {
-              cpWhite = Number(cpMatch[1]) * sign;
-            }
-
-            const existing = linesByPv.get(pvNum);
-            if (!existing || curDepth >= existing.depth) {
-              linesByPv.set(pvNum, {
-                multipv: pvNum,
-                depth: curDepth,
-                cpWhite,
-                mateWhite,
-                pvUci,
-                pvSan: uciLineToSan(fen, pvUci),
-              });
-            }
-
-            if (options?.onProgress && pvNum === 1 && curDepth > lastDepthEmitted && curDepth >= 6) {
-              lastDepthEmitted = curDepth;
-              options.onProgress(buildResult(pvUci[0] || ""));
-            }
-          } else if (raw.startsWith("bestmove ")) {
-            finished = true;
-            cleanup();
-            const best = raw.split(/\s+/)[1] || "";
-            resolve(buildResult(best));
-          }
-        };
-
-        try {
-          worker.addEventListener("message", onMsg);
-          worker.postMessage(`setoption name MultiPV value ${multiPv}`);
-          worker.postMessage(`setoption name Skill Level value ${skillLevel}`);
-          worker.postMessage(`position fen ${fen}`);
-          worker.postMessage(`go depth ${depth}`);
-        } catch (err) {
-          finished = true;
-          cleanup();
-          reject(err);
-        }
+      return runWorkerEval(worker, fen, {
+        depth,
+        multiPv,
+        skillLevel,
+        onProgress: options?.onProgress,
+        registerAbort: (fn) => {
+          this.currentAbort = fn;
+        },
+      }).finally(() => {
+        this.currentAbort = null;
       });
     });
 
@@ -268,11 +305,116 @@ class StockfishController {
 
 export const stockfishEngine = new StockfishController();
 
+/**
+ * Evaluates a batch of FEN positions in parallel using a pool of Stockfish WASM workers.
+ */
+async function evaluatePositionsInPool(
+  tasks: { fen: string; multiPv: number }[],
+  options: {
+    depth: number;
+    concurrency?: number;
+    signal?: AbortSignal;
+    onProgress?: (completed: number, total: number) => void;
+  }
+): Promise<PositionEvalResult[]> {
+  const { depth, signal, onProgress } = options;
+  const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+  const targetWorkers = Math.min(Math.max(2, hw - 1), options.concurrency ?? 3, Math.max(1, tasks.length));
+
+  const workers: Worker[] = [];
+  for (let i = 0; i < targetWorkers; i++) {
+    if (signal?.aborted) break;
+    try {
+      const w = await createStockfishWorker();
+      workers.push(w);
+    } catch {
+      // If creating additional workers fails, proceed with whatever workers succeeded
+      if (workers.length === 0 && i === targetWorkers - 1) {
+        throw new Error("Could not initialize Stockfish worker pool.");
+      }
+    }
+  }
+
+  if (workers.length === 0) {
+    throw new Error("Analysis cancelled.");
+  }
+
+  const results: PositionEvalResult[] = new Array(tasks.length);
+  let nextIdx = 0;
+  let completed = 0;
+
+  const cleanupWorkers = () => {
+    for (const w of workers) {
+      try {
+        w.postMessage("stop");
+        w.terminate();
+      } catch {}
+    }
+  };
+
+  if (signal) {
+    signal.addEventListener("abort", cleanupWorkers, { once: true });
+  }
+
+  try {
+    await Promise.all(
+      workers.map(async (worker) => {
+        while (nextIdx < tasks.length) {
+          if (signal?.aborted) {
+            throw new Error("Analysis cancelled.");
+          }
+          const idx = nextIdx++;
+          const task = tasks[idx];
+          const res = await runWorkerEval(worker, task.fen, {
+            depth,
+            multiPv: task.multiPv,
+            timeoutMs: depth >= 18 ? 28000 : 16000,
+          });
+          if (signal?.aborted) {
+            throw new Error("Analysis cancelled.");
+          }
+          results[idx] = res;
+          completed++;
+          onProgress?.(completed, tasks.length);
+        }
+      })
+    );
+  } finally {
+    if (signal) {
+      signal.removeEventListener("abort", cleanupWorkers);
+    }
+    cleanupWorkers();
+  }
+
+  return results;
+}
+
+function checkLeavesPieceEnPrise(fenAfter: string, moverColor: PlayerColor): boolean {
+  try {
+    const c = new Chess(fenAfter);
+    const oppMoves = c.moves({ verbose: true });
+    for (const m of oppMoves) {
+      if (!m.captured) continue;
+      const capVal = PIECE_VALS[m.captured] || 0;
+      const attVal = PIECE_VALS[m.piece] || 0;
+      const isDefended = c.isAttacked(m.to as Chess["isAttacked"] extends (s: infer S, ...args: never[]) => boolean ? S : never, moverColor === "white" ? "w" : "b");
+      if (capVal >= 3 && (!isDefended || capVal > attVal)) {
+        return true;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
 export async function analyzeGameWithStockfish(
   game: StoredGame,
   repertoireNodes: Map<string, RepertoireNode>,
   options?: {
     depth?: number;
+    multiPv?: number;
+    concurrency?: number;
     onProgress?: (completedPlies: number, totalPlies: number) => void;
     signal?: AbortSignal;
   }
@@ -281,14 +423,19 @@ export async function analyzeGameWithStockfish(
   whiteAccuracy: number;
   blackAccuracy: number;
   userAccuracy: number;
+  estimatedWhiteElo: number;
+  estimatedBlackElo: number;
+  maxUserEvalCp: number;
+  minUserEvalCp: number;
+  reviewDepth: number;
   counts: NonNullable<StoredGame["counts"]>;
   extractedBlunders: PersonalBlunderPuzzle[];
 }> {
-  const depth = options?.depth ?? 10;
+  const depth = options?.depth ?? 14;
+  const defaultMultiPv = options?.multiPv ?? (depth >= 12 ? 2 : 1);
   const chess = new Chess();
   const totalPlies = game.movesSan.length;
 
-  // Pre-build FEN sequence
   const stepPositions: {
     ply: number;
     moveSan: string;
@@ -297,11 +444,14 @@ export async function analyzeGameWithStockfish(
     fenAfter: string;
     moverColor: PlayerColor;
     isSacrifice: boolean;
+    leavesPieceEnPrise: boolean;
+    isForced: boolean;
     clockRemainingSec?: number;
   }[] = [];
 
   for (let i = 0; i < game.movesSan.length; i++) {
     const fenBefore = chess.fen();
+    const legalCount = chess.moves().length;
     const matBefore = getMaterialBalance(fenBefore);
     const mv = chess.move(game.movesSan[i]);
     if (!mv) break;
@@ -319,37 +469,57 @@ export async function analyzeGameWithStockfish(
       fenAfter,
       moverColor,
       isSacrifice: matDelta <= -2,
+      leavesPieceEnPrise: checkLeavesPieceEnPrise(fenAfter, moverColor),
+      isForced: legalCount <= 1,
       clockRemainingSec: game.clocksSec[i],
     });
   }
 
-  // Evaluate each position once (N+1 positions)
-  const evals: PositionEvalResult[] = [];
+  // Evaluate N+1 unique positions in parallel
+  const evalTasks: { fen: string; multiPv: number }[] = [];
   for (let i = 0; i <= stepPositions.length; i++) {
-    if (options?.signal?.aborted) {
-      throw new Error("Analysis cancelled.");
+    if (i < stepPositions.length) {
+      const step = stepPositions[i];
+      evalTasks.push({
+        fen: step.fenBefore,
+        multiPv: step.isForced ? 1 : defaultMultiPv,
+      });
+    } else {
+      const lastFen = stepPositions[stepPositions.length - 1]?.fenAfter || chess.fen();
+      evalTasks.push({ fen: lastFen, multiPv: 1 });
     }
-    const fen = i < stepPositions.length ? stepPositions[i].fenBefore : stepPositions[stepPositions.length - 1]?.fenAfter || chess.fen();
-    const res = await stockfishEngine.evaluatePosition(fen, { depth, multiPv: 1 });
-    evals.push(res);
-    options?.onProgress?.(Math.min(i + 1, totalPlies), totalPlies);
   }
+
+  const evals = await evaluatePositionsInPool(evalTasks, {
+    depth,
+    concurrency: options?.concurrency ?? 3,
+    signal: options?.signal,
+    onProgress: (done, total) => {
+      options?.onProgress?.(Math.min(done, totalPlies), Math.max(1, totalPlies));
+    },
+  });
 
   const plies: AnalyzedPly[] = [];
   const whiteWinDrops: number[] = [];
   const blackWinDrops: number[] = [];
   const counts: NonNullable<StoredGame["counts"]> = {
     brilliant: 0,
+    great: 0,
     best: 0,
+    excellent: 0,
     good: 0,
+    book: 0,
     inaccuracy: 0,
     mistake: 0,
+    miss: 0,
     blunder: 0,
   };
   const extractedBlunders: PersonalBlunderPuzzle[] = [];
 
   let userLeftBook = false;
   let oppLeftBook = false;
+  let maxUserEvalCp = -10000;
+  let minUserEvalCp = 10000;
 
   for (let i = 0; i < stepPositions.length; i++) {
     const step = stepPositions[i];
@@ -361,10 +531,24 @@ export async function analyzeGameWithStockfish(
     const evalAfterCp = afterEval?.lines[0]?.cpWhite ?? evalBeforeCp;
     const mateAfter = afterEval?.lines[0]?.mateWhite ?? null;
 
+    // Track user eval extremes (from user's POV)
+    const afterUserPov = game.userColor === "white" ? evalAfterCp : -evalAfterCp;
+    if (afterUserPov > maxUserEvalCp) maxUserEvalCp = afterUserPov;
+    if (afterUserPov < minUserEvalCp) minUserEvalCp = afterUserPov;
+
     const normBefore = normalizeFen(step.fenBefore);
+    const normAfter = normalizeFen(step.fenAfter);
+    const bookCheck = isStandardBookPosition(
+      normBefore,
+      normAfter,
+      step.moveUci,
+      step.moveSan,
+      step.ply,
+      repertoireNodes
+    );
+
     const repNode = repertoireNodes.get(normBefore);
     const repEdge = repNode?.edges.find((e) => e.uci === step.moveUci || e.san === step.moveSan);
-    const inBook = Boolean(repEdge) && step.ply <= 16;
 
     let repertoireDeviation: "user" | "opponent" | null = null;
     if (repNode && !repEdge && step.ply <= 16) {
@@ -380,8 +564,17 @@ export async function analyzeGameWithStockfish(
     const bestMoveUci = beforeEval?.bestMoveUci || step.moveUci;
     const bestMoveSan = beforeEval?.bestMoveSan || step.moveSan;
     const pvSan = beforeEval?.lines[0]?.pvSan || [];
+    const bestPvUci = beforeEval?.lines[0]?.pvUci || [];
 
-    const { cpLoss, classification } = classifyMove({
+    const secondLine = beforeEval?.lines[1];
+    const secondBestMoveUci = secondLine?.pvUci[0];
+    const secondBestMoveSan = secondLine?.pvSan[0];
+    const secondBestEvalCp = secondLine?.cpWhite;
+
+    const refutationPvSan = afterEval?.lines[0]?.pvSan || [];
+    const refutationPvUci = afterEval?.lines[0]?.pvUci || [];
+
+    const { cpLoss, winDrop, winBefore, winAfter, classification } = classifyMove({
       moverColor: step.moverColor,
       evalBeforeCp,
       evalAfterCp,
@@ -389,24 +582,23 @@ export async function analyzeGameWithStockfish(
       mateAfter,
       playedUci: step.moveUci,
       bestUci: bestMoveUci,
+      secondBestEvalCp: secondBestEvalCp ?? null,
       isSacrifice: step.isSacrifice,
+      leavesPieceEnPrise: step.leavesPieceEnPrise,
+      isForced: step.isForced,
       ply: step.ply,
-      inBook,
+      inBook: bookCheck.inBook,
     });
-
-    const beforePov = step.moverColor === "white" ? evalBeforeCp : -evalBeforeCp;
-    const afterPov = step.moverColor === "white" ? evalAfterCp : -evalAfterCp;
-    const winDrop = Math.max(0, cpToWinProb(beforePov) - cpToWinProb(afterPov));
 
     if (step.moverColor === "white") whiteWinDrops.push(winDrop);
     else blackWinDrops.push(winDrop);
 
-    if (step.moverColor === game.userColor && classification !== "book") {
+    if (step.moverColor === game.userColor) {
       counts[classification] = (counts[classification] || 0) + 1;
     }
 
     const phase = detectPhase(step.fenBefore, step.ply);
-    const coachExplanation = generateCoachExplanation({
+    const coach = generateCoachExplanation({
       fenBefore: step.fenBefore,
       fenAfter: step.fenAfter,
       moveSan: step.moveSan,
@@ -414,8 +606,11 @@ export async function analyzeGameWithStockfish(
       bestMoveSan,
       bestMoveUci,
       pvSan,
+      refutationPvSan,
       classification,
       cpLoss,
+      winBefore,
+      winAfter,
       moverColor: step.moverColor,
       phase,
       repertoireNote: repEdge?.note || repNode?.notes,
@@ -435,17 +630,28 @@ export async function analyzeGameWithStockfish(
       bestMoveUci,
       bestMoveSan,
       pvSan,
+      bestPvUci,
+      secondBestMoveUci,
+      secondBestMoveSan,
+      secondBestEvalCp,
+      refutationPvSan,
+      refutationPvUci,
+      winProbBefore: Math.round(winBefore),
+      winProbAfter: Math.round(winAfter),
       cpLoss,
       classification,
-      coachExplanation,
+      coachExplanation: coach.coachExplanation,
+      shortSummary: coach.shortSummary,
+      deeperExplanation: coach.deeperExplanation,
+      isForced: step.isForced,
       clockRemainingSec: step.clockRemainingSec,
       phase,
     });
 
-    // Extract user mistakes/blunders into Personal Tactics Bank!
+    // Extract user mistakes/blunders/misses into Personal Tactics Bank!
     if (
       step.moverColor === game.userColor &&
-      (classification === "blunder" || classification === "mistake") &&
+      (classification === "blunder" || classification === "mistake" || classification === "miss") &&
       bestMoveUci &&
       bestMoveUci !== step.moveUci &&
       cpLoss >= 140
@@ -469,7 +675,7 @@ export async function analyzeGameWithStockfish(
           phase,
         }),
         openingName: game.ecoName,
-        coachExplanation,
+        coachExplanation: coach.shortSummary,
         solvedCount: 0,
         failedCount: 0,
       });
@@ -480,11 +686,19 @@ export async function analyzeGameWithStockfish(
   const blackAccuracy = computeAccuracyFromWinDrops(blackWinDrops);
   const userAccuracy = game.userColor === "white" ? whiteAccuracy : blackAccuracy;
 
+  const whiteOppRating = game.userColor === "white" ? game.opponentRating : game.userRating;
+  const blackOppRating = game.userColor === "black" ? game.opponentRating : game.userRating;
+
   return {
     plies,
     whiteAccuracy,
     blackAccuracy,
     userAccuracy,
+    estimatedWhiteElo: estimateGameElo(whiteAccuracy, whiteOppRating),
+    estimatedBlackElo: estimateGameElo(blackAccuracy, blackOppRating),
+    maxUserEvalCp: maxUserEvalCp === -10000 ? 0 : maxUserEvalCp,
+    minUserEvalCp: minUserEvalCp === 10000 ? 0 : minUserEvalCp,
+    reviewDepth: depth,
     counts,
     extractedBlunders,
   };

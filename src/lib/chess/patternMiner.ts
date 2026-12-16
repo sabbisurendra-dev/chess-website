@@ -1,5 +1,5 @@
 import { Chess } from "chess.js";
-import type { PlayerColor, StoredGame } from "@/types/chess";
+import type { OpeningSummary, PatternFamily, PlayerColor, StoredGame } from "@/types/chess";
 import { normalizeFen, START_FEN } from "./fen";
 
 export interface OpeningLeak {
@@ -303,7 +303,7 @@ export function analyzePhaseAndClock(games: StoredGame[]): PhaseClockDiagnostics
     if (timeTroubleLosses > 0) {
       const pct = Math.round((timeTroubleLosses / Math.max(1, white.losses + black.losses)) * 100);
       recurringPatterns.push(
-        `${timeTroubleLosses} losses (${pct}% of losses) occurred with under 20 seconds left on the clock — FSRS opening drills will save critical opening minutes.`
+        `${timeTroubleLosses} losses (${pct}% of losses) occurred with under 20 seconds left on the clock — daily opening drills will save critical opening minutes.`
       );
     }
 
@@ -325,4 +325,204 @@ export function analyzePhaseAndClock(games: StoredGame[]): PhaseClockDiagnostics
     blundersByPhase,
     recurringPatterns,
   };
+}
+
+export interface FrequencyBucket {
+  games: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  winRate: number;
+}
+
+export interface UserPlayedOpeningStat extends FrequencyBucket {
+  ecoName: string;
+  ecoSlug: string;
+  userColor: PlayerColor;
+  sampleMoves: string[];
+  recentGameId: string;
+}
+
+/**
+ * Checks whether a game qualifies as a "Thrown Win" (reached >= thresholdCp from user's POV, then lost).
+ */
+export function getGameMaxUserEvalCp(g: StoredGame): number | null {
+  if (typeof g.maxUserEvalCp === "number") return g.maxUserEvalCp;
+  if (!g.reviewMoves || g.reviewMoves.length === 0) return null;
+  let best = -10000;
+  for (const ply of g.reviewMoves) {
+    const pov = g.userColor === "white" ? ply.evalAfterCp : -ply.evalAfterCp;
+    if (pov > best) best = pov;
+  }
+  return best === -10000 ? null : best;
+}
+
+export function isThrownWin(g: StoredGame, thresholdCp = 300): boolean {
+  if (g.result !== "loss") return false;
+  const maxCp = getGameMaxUserEvalCp(g);
+  return maxCp != null && maxCp >= thresholdCp;
+}
+
+const OPENING_MATCH_TOKENS: Record<string, string[]> = {
+  "vienna-gambit": ["vienna gambit", "vienna game"],
+  "vienna-bc4": ["vienna game", "bishop's opening", "vienna"],
+  "grand-prix-attack": ["grand prix", "closed sicilian", "sicilian"],
+  "caro-kann-two-knights": ["caro-kann", "two knights"],
+  "latvian-gambit": ["latvian"],
+  "rousseau-gambit": ["rousseau", "italian"],
+  "jaenisch-schliemann": ["schliemann", "jaenisch", "ruy lopez"],
+  "kings-indian-defense": ["king's indian", "kings indian", "pirc"],
+  "kid-setup-vs-english": ["english", "king's indian"],
+  "f5-vs-english": ["english", "dutch"],
+};
+
+function gameMatchesOpening(g: StoredGame, op: OpeningSummary): boolean {
+  if (g.userColor !== op.color) return false;
+
+  // 1. Exact move prefix match (first 4-6 plies)
+  const prefixLen = Math.min(op.startMovesSan.length, 6);
+  if (prefixLen >= 3 && g.movesSan.length >= prefixLen) {
+    let allMatch = true;
+    for (let i = 0; i < prefixLen; i++) {
+      if (g.movesSan[i] !== op.startMovesSan[i]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) return true;
+  }
+
+  // 2. ECO name token match
+  const ecoLower = `${g.ecoName} ${g.ecoSlug}`.toLowerCase();
+  const tokens = OPENING_MATCH_TOKENS[op.id];
+  if (tokens) {
+    if (op.id === "grand-prix-attack") {
+      return (
+        ecoLower.includes("grand prix") ||
+        (g.movesSan[0] === "e4" && g.movesSan[1] === "c5" && g.movesSan[2] === "Nc3")
+      );
+    }
+    if (op.id === "vienna-gambit" || op.id === "vienna-bc4") {
+      return (
+        ecoLower.includes("vienna") ||
+        (g.movesSan[0] === "e4" && g.movesSan[1] === "e5" && g.movesSan[2] === "Nc3")
+      );
+    }
+    return tokens.some((t) => ecoLower.includes(t));
+  }
+
+  const nameFirst = op.name.toLowerCase().split("—")[0]?.trim();
+  return Boolean(nameFirst && nameFirst.length >= 4 && ecoLower.includes(nameFirst));
+}
+
+export function computeOpeningFrequencies(
+  games: StoredGame[],
+  families: PatternFamily[],
+  openings: OpeningSummary[]
+): {
+  byOpeningId: Record<string, FrequencyBucket>;
+  byFamilyId: Record<string, FrequencyBucket>;
+  userMostPlayed: UserPlayedOpeningStat[];
+} {
+  const byOpeningId: Record<string, FrequencyBucket> = {};
+  const byFamilyId: Record<string, FrequencyBucket> = {};
+
+  for (const op of openings) {
+    byOpeningId[op.id] = { games: 0, wins: 0, draws: 0, losses: 0, winRate: 0 };
+  }
+  for (const fam of families) {
+    byFamilyId[fam.id] = { games: 0, wins: 0, draws: 0, losses: 0, winRate: 0 };
+  }
+
+  for (const g of games) {
+    const matchedFamilies = new Set<string>();
+    for (const op of openings) {
+      if (gameMatchesOpening(g, op)) {
+        const b = byOpeningId[op.id];
+        b.games++;
+        if (g.result === "win") b.wins++;
+        else if (g.result === "draw") b.draws++;
+        else b.losses++;
+        matchedFamilies.add(op.familyId);
+      }
+    }
+    for (const famId of matchedFamilies) {
+      const fb = byFamilyId[famId];
+      if (!fb) continue;
+      fb.games++;
+      if (g.result === "win") fb.wins++;
+      else if (g.result === "draw") fb.draws++;
+      else fb.losses++;
+    }
+  }
+
+  for (const b of Object.values(byOpeningId)) {
+    b.winRate = b.games ? Math.round(((b.wins + b.draws * 0.5) / b.games) * 100) : 0;
+  }
+  for (const fb of Object.values(byFamilyId)) {
+    fb.winRate = fb.games ? Math.round(((fb.wins + fb.draws * 0.5) / fb.games) * 100) : 0;
+  }
+
+  // Group all played games by userColor + ecoName for "Most Played in Your Games"
+  const playedMap = new Map<
+    string,
+    {
+      ecoName: string;
+      ecoSlug: string;
+      userColor: PlayerColor;
+      games: number;
+      wins: number;
+      draws: number;
+      losses: number;
+      sampleMoves: string[];
+      recentGameId: string;
+      recentTime: number;
+    }
+  >();
+
+  for (const g of games) {
+    const key = `${g.userColor}:${g.ecoName}`;
+    let cur = playedMap.get(key);
+    if (!cur) {
+      cur = {
+        ecoName: g.ecoName,
+        ecoSlug: g.ecoSlug,
+        userColor: g.userColor,
+        games: 0,
+        wins: 0,
+        draws: 0,
+        losses: 0,
+        sampleMoves: g.movesSan.slice(0, 8),
+        recentGameId: g.id,
+        recentTime: g.endTime,
+      };
+      playedMap.set(key, cur);
+    }
+    cur.games++;
+    if (g.result === "win") cur.wins++;
+    else if (g.result === "draw") cur.draws++;
+    else cur.losses++;
+    if (g.endTime > cur.recentTime) {
+      cur.recentTime = g.endTime;
+      cur.recentGameId = g.id;
+      cur.sampleMoves = g.movesSan.slice(0, 8);
+    }
+  }
+
+  const userMostPlayed: UserPlayedOpeningStat[] = [...playedMap.values()]
+    .map((p) => ({
+      ecoName: p.ecoName,
+      ecoSlug: p.ecoSlug,
+      userColor: p.userColor,
+      games: p.games,
+      wins: p.wins,
+      draws: p.draws,
+      losses: p.losses,
+      winRate: Math.round(((p.wins + p.draws * 0.5) / p.games) * 100),
+      sampleMoves: p.sampleMoves,
+      recentGameId: p.recentGameId,
+    }))
+    .sort((a, b) => b.games - a.games || b.winRate - a.winRate);
+
+  return { byOpeningId, byFamilyId, userMostPlayed };
 }
