@@ -33,7 +33,11 @@ const DRAW_RESULTS = new Set([
   "timevsinsufficient",
 ]);
 
-function mapChessComGame(raw: RawChessComGame, targetUsername: string, yearMonth: string): StoredGame | null {
+function mapChessComGame(
+  raw: RawChessComGame,
+  targetUsername: string,
+  yearMonth: string
+): StoredGame | null {
   if (!raw.pgn || (raw.rules && raw.rules !== "chess")) return null;
 
   const targetLower = targetUsername.toLowerCase();
@@ -90,10 +94,15 @@ function mapChessComGame(raw: RawChessComGame, targetUsername: string, yearMonth
 
 export interface SyncProgress {
   phase: "profile" | "archives" | "done";
+  mode: "recent" | "full";
   completedMonths: number;
   totalMonths: number;
+  totalArchivesAvailable: number;
+  syncedMonthsCount: number;
   currentMonthLabel?: string;
   gamesAdded: number;
+  gamesTotalForUser: number;
+  statusText: string;
 }
 
 export async function fetchProfileSummary(username: string): Promise<{
@@ -118,47 +127,150 @@ export async function fetchProfileSummary(username: string): Promise<{
   return data;
 }
 
+function getArchiveYearMonth(url: string): string {
+  const parts = url.split("/");
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+}
+
+/**
+ * Selects archive URLs overlapping the full last 90 days (up to 4 calendar months so
+ * day 1 of a new month still loads the complete 3-month window).
+ */
+function selectRecentArchiveUrls(reversedNewestFirst: string[]): string[] {
+  const now = new Date();
+  const cutoff = new Date(Date.now() - 90 * 86400 * 1000);
+  const cutoffYm = `${cutoff.getUTCFullYear()}/${String(cutoff.getUTCMonth() + 1).padStart(2, "0")}`;
+  const currentYm = `${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+
+  const inWindow = reversedNewestFirst.filter((u) => {
+    const ym = getArchiveYearMonth(u);
+    return ym >= cutoffYm && ym <= currentYm;
+  });
+
+  if (inWindow.length > 0) return inWindow;
+  return reversedNewestFirst.slice(0, 3);
+}
+
+async function fetchArchiveWithRetry(
+  url: string,
+  signal?: AbortSignal
+): Promise<Response | null> {
+  const delays = [1200, 2500, 4000];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    if (signal?.aborted) return null;
+    const res = await fetch(url, { signal });
+    if (res.ok || res.status === 404) return res;
+    if ((res.status === 429 || res.status === 502 || res.status === 503) && attempt < delays.length) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, delays[attempt]);
+        if (signal) {
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true }
+          );
+        }
+      });
+      continue;
+    }
+    return res;
+  }
+  return null;
+}
+
 export async function syncChessComGames(params: {
   username: string;
   mode: "recent" | "full";
   recentMonthCount?: number;
   onProgress?: (p: SyncProgress) => void;
+  onMonthSaved?: () => void;
   signal?: AbortSignal;
-}): Promise<{ gamesTotal: number; gamesAdded: number }> {
+}): Promise<{ gamesTotal: number; gamesAdded: number; syncedMonthsCount: number; totalArchivesAvailable: number }> {
   await ensureSeeded();
   const username = params.username.trim().toLowerCase();
-  const recentCount = params.recentMonthCount ?? 3;
+  const modeLabel = params.mode === "full" ? "Entire History" : "Last 3 Months";
+
+  const existingTotalStart = await db.games.where("username").equals(username).count();
+  const settingsStart = await db.settings.get("singleton");
+  const alreadySynced = new Set(settingsStart?.syncedMonths || []);
+  const countUserSynced = () =>
+    [...alreadySynced].filter((m) => m.startsWith(`${username}:`)).length;
 
   params.onProgress?.({
     phase: "profile",
+    mode: params.mode,
     completedMonths: 0,
-    totalMonths: 1,
+    totalMonths: 0,
+    totalArchivesAvailable: settingsStart?.totalArchivesAvailable || 0,
+    syncedMonthsCount: countUserSynced(),
     gamesAdded: 0,
+    gamesTotalForUser: existingTotalStart,
+    statusText: `Checking Chess.com archives for @${username}...`,
   });
 
   const { archives } = await fetchProfileSummary(username);
   if (archives.length === 0) {
-    return { gamesTotal: 0, gamesAdded: 0 };
+    return {
+      gamesTotal: existingTotalStart,
+      gamesAdded: 0,
+      syncedMonthsCount: 0,
+      totalArchivesAvailable: 0,
+    };
   }
+
+  // Persist archive total immediately so UI prompts know full history scope right away
+  await db.settings.update("singleton", {
+    chessComUsername: username,
+    totalArchivesAvailable: archives.length,
+  });
 
   // Archives come oldest -> newest from Chess.com; reverse so newest sync first!
   const reversed = [...archives].reverse();
-  const targetUrls = params.mode === "recent" ? reversed.slice(0, recentCount) : reversed;
+  const targetUrls =
+    params.mode === "full"
+      ? reversed
+      : params.recentMonthCount
+        ? reversed.slice(0, params.recentMonthCount)
+        : selectRecentArchiveUrls(reversed);
 
-  const settings = await db.settings.get("singleton");
-  const alreadySynced = new Set(settings?.syncedMonths || []);
   const currentUtcMonth = `${new Date().getUTCFullYear()}/${String(
     new Date().getUTCMonth() + 1
   ).padStart(2, "0")}`;
 
-  // Always re-fetch the latest/current month, skip historical months already cached unless missing
+  // Always re-fetch the latest/current month; skip historical months already cached
   const urlsToFetch = targetUrls.filter((u, idx) => {
-    const ym = u.split("/").slice(-2).join("/");
+    const ym = getArchiveYearMonth(u);
     if (idx === 0 || ym === currentUtcMonth) return true;
     return !alreadySynced.has(`${username}:${ym}`);
   });
 
   let gamesAdded = 0;
+  let totalForUser = existingTotalStart;
+
+  if (urlsToFetch.length === 0) {
+    const finalSyncedCount = countUserSynced();
+    params.onProgress?.({
+      phase: "done",
+      mode: params.mode,
+      completedMonths: 0,
+      totalMonths: 0,
+      totalArchivesAvailable: archives.length,
+      syncedMonthsCount: finalSyncedCount,
+      gamesAdded: 0,
+      gamesTotalForUser: totalForUser,
+      statusText: `Up to date · ${totalForUser} games loaded (${finalSyncedCount}/${archives.length} months).`,
+    });
+    return {
+      gamesTotal: totalForUser,
+      gamesAdded: 0,
+      syncedMonthsCount: finalSyncedCount,
+      totalArchivesAvailable: archives.length,
+    };
+  }
+
   for (let i = 0; i < urlsToFetch.length; i++) {
     if (params.signal?.aborted) break;
     const url = urlsToFetch[i];
@@ -169,23 +281,25 @@ export async function syncChessComGames(params: {
 
     params.onProgress?.({
       phase: "archives",
+      mode: params.mode,
       completedMonths: i,
       totalMonths: urlsToFetch.length,
+      totalArchivesAvailable: archives.length,
+      syncedMonthsCount: countUserSynced(),
       currentMonthLabel: ym,
       gamesAdded,
+      gamesTotalForUser: totalForUser,
+      statusText: `Syncing ${modeLabel} · ${ym} (${i + 1}/${urlsToFetch.length} months) · ${totalForUser} games loaded`,
     });
 
-    const res = await fetch(
-      `/api/chesscom/archive?username=${encodeURIComponent(username)}&year=${year}&month=${month}`,
-      { signal: params.signal }
-    );
+    const apiUrl = `/api/chesscom/archive?username=${encodeURIComponent(username)}&year=${year}&month=${month}`;
+    const res = await fetchArchiveWithRetry(apiUrl, params.signal);
 
-    if (res.status === 429) {
-      // Respect Chess.com rate limit cleanly with a brief backoff
-      await new Promise((r) => setTimeout(r, 1500));
+    if (!res) break; // aborted
+    if (!res.ok) {
+      // Do NOT mark this month as synced so a future retry recovers it cleanly
       continue;
     }
-    if (!res.ok) continue;
 
     const payload = await res.json();
     const rawGames: RawChessComGame[] = payload.games || [];
@@ -194,20 +308,27 @@ export async function syncChessComGames(params: {
       .filter((g): g is StoredGame => g !== null);
 
     if (mapped.length > 0) {
-      // Preserve existing Stockfish analysis if already analyzed!
+      // Preserve ALL existing Stockfish analysis fields when re-fetching overlapping months
       const existingRows = await db.games.bulkGet(mapped.map((m) => m.id));
       const existingById = new Map(
         existingRows.filter((r): r is StoredGame => Boolean(r)).map((r) => [r.id, r])
       );
       const merged = mapped.map((m) => {
         const prev = existingById.get(m.id);
-        if (prev?.analyzed) {
+        if (prev && (prev.analyzed || prev.openingScanned || prev.openingReviewMoves?.length)) {
           return {
             ...m,
             analyzed: prev.analyzed,
+            openingScanned: prev.openingScanned,
+            openingReviewMoves: prev.openingReviewMoves,
+            reviewDepth: prev.reviewDepth,
             whiteAccuracy: prev.whiteAccuracy,
             blackAccuracy: prev.blackAccuracy,
             userAccuracy: prev.userAccuracy,
+            estimatedWhiteElo: prev.estimatedWhiteElo,
+            estimatedBlackElo: prev.estimatedBlackElo,
+            maxUserEvalCp: prev.maxUserEvalCp,
+            minUserEvalCp: prev.minUserEvalCp,
             counts: prev.counts,
             reviewMoves: prev.reviewMoves,
           };
@@ -215,30 +336,59 @@ export async function syncChessComGames(params: {
         return m;
       });
       await db.games.bulkPut(merged);
-      gamesAdded += mapped.length;
+      const newlyAdded = mapped.filter((m) => !existingById.has(m.id)).length;
+      gamesAdded += newlyAdded;
     }
 
+    // Mark synced and persist IMMEDIATELY so pausing/refreshing keeps every month completed
     alreadySynced.add(`${username}:${ym}`);
+    totalForUser = await db.games.where("username").equals(username).count();
+
+    await db.settings.update("singleton", {
+      chessComUsername: username,
+      lastSyncedAt: Date.now(),
+      syncedMonths: [...alreadySynced],
+      totalArchivesAvailable: archives.length,
+    });
+
+    params.onProgress?.({
+      phase: "archives",
+      mode: params.mode,
+      completedMonths: i + 1,
+      totalMonths: urlsToFetch.length,
+      totalArchivesAvailable: archives.length,
+      syncedMonthsCount: countUserSynced(),
+      currentMonthLabel: ym,
+      gamesAdded,
+      gamesTotalForUser: totalForUser,
+      statusText: `Syncing ${modeLabel} · ${ym} (${i + 1}/${urlsToFetch.length} months) · ${totalForUser} games loaded`,
+    });
+    params.onMonthSaved?.();
 
     if (i < urlsToFetch.length - 1) {
       await new Promise((r) => setTimeout(r, 120));
     }
   }
 
-  const totalForUser = await db.games.where("username").equals(username).count();
-  await db.settings.update("singleton", {
-    chessComUsername: username,
-    lastSyncedAt: Date.now(),
-    syncedMonths: [...alreadySynced],
-    totalArchivesAvailable: archives.length,
-  });
+  const finalSyncedCount = countUserSynced();
+  totalForUser = await db.games.where("username").equals(username).count();
 
   params.onProgress?.({
     phase: "done",
+    mode: params.mode,
     completedMonths: urlsToFetch.length,
     totalMonths: urlsToFetch.length,
+    totalArchivesAvailable: archives.length,
+    syncedMonthsCount: finalSyncedCount,
     gamesAdded,
+    gamesTotalForUser: totalForUser,
+    statusText: `Loaded ${totalForUser} games (${finalSyncedCount}/${archives.length} months).`,
   });
 
-  return { gamesTotal: totalForUser, gamesAdded };
+  return {
+    gamesTotal: totalForUser,
+    gamesAdded,
+    syncedMonthsCount: finalSyncedCount,
+    totalArchivesAvailable: archives.length,
+  };
 }

@@ -1,18 +1,16 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CheckCircle2, Cpu, ExternalLink, Eye, Lightbulb, RotateCcw, X } from "lucide-react";
+import { CheckCircle2, Cpu, ExternalLink, Eye, Lightbulb, RotateCcw } from "lucide-react";
 import type {
   BoardArrow,
   BoardCircle,
   PersonalBlunderPuzzle,
-  RepertoireNode,
   StoredGame,
 } from "@/types/chess";
 import { db, ensureSeeded } from "@/lib/storage/db";
-import { analyzeGameWithStockfish } from "@/lib/chess/stockfish";
 import {
   analyzeBehavioralHabits,
   mineTacticalMotifs,
@@ -20,11 +18,13 @@ import {
 } from "@/lib/chess/patternMiner";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
+import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
 function MistakePatternsContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const { setContextState } = useChessAi();
+  const { username: activeUser, scanState, dataVersion, startScan } = useSyncAndScan();
 
   const paramView = searchParams.get("view");
   const paramMotif = searchParams.get("motif") || "all";
@@ -37,7 +37,6 @@ function MistakePatternsContent() {
   const [username, setUsername] = useState("ssaabbbbii");
   const [games, setGames] = useState<StoredGame[]>([]);
   const [blunders, setBlunders] = useState<PersonalBlunderPuzzle[]>([]);
-  const [nodesMap, setNodesMap] = useState<Map<string, RepertoireNode>>(new Map());
 
   // Drill state
   const [activeId, setActiveId] = useState<string>("");
@@ -46,30 +45,24 @@ function MistakePatternsContent() {
   const [showAnswer, setShowAnswer] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
-  // Batch Scan
-  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
-  const scanAbortRef = useRef<AbortController | null>(null);
-
   const loadData = useCallback(async (explicitUser?: string) => {
     await ensureSeeded();
     const s = await db.settings.get("singleton");
     const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
     setUsername(u);
 
-    const [userGames, storedBlunders, nodes] = await Promise.all([
+    const [userGames, storedBlunders] = await Promise.all([
       db.games.where("username").equals(u).reverse().sortBy("endTime"),
       db.personalBlunders.toArray(),
-      db.nodes.toArray(),
     ]);
 
     setGames(userGames);
     setBlunders(storedBlunders);
-    setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
   }, []);
 
   useEffect(() => {
-    loadData();
-    const onGamesUpdated = () => loadData();
+    loadData(activeUser);
+    const onGamesUpdated = () => loadData(activeUser);
     const onUserChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ username?: string }>).detail;
       loadData(detail?.username);
@@ -77,11 +70,10 @@ function MistakePatternsContent() {
     window.addEventListener("chess-os-games-updated", onGamesUpdated);
     window.addEventListener("chess-os-user-changed", onUserChanged);
     return () => {
-      scanAbortRef.current?.abort();
       window.removeEventListener("chess-os-games-updated", onGamesUpdated);
       window.removeEventListener("chess-os-user-changed", onUserChanged);
     };
-  }, [loadData]);
+  }, [loadData, activeUser, dataVersion]);
 
   useEffect(() => {
     if (paramView === "habits") setView("habits");
@@ -104,6 +96,10 @@ function MistakePatternsContent() {
   const motifData = useMemo(() => mineTacticalMotifs(games, blunders), [games, blunders]);
   const habits = useMemo(() => analyzeBehavioralHabits(games), [games]);
   const unanalyzedCount = useMemo(() => games.filter((g) => !g.analyzed).length, [games]);
+  const unanalyzed3mCount = useMemo(() => {
+    const cutoffSec = Math.floor(Date.now() / 1000) - 90 * 86400;
+    return games.filter((g) => !g.analyzed && g.endTime >= cutoffSec).length;
+  }, [games]);
 
   const filteredInstances = useMemo(() => {
     if (selectedMotif === "all") return motifData.instances;
@@ -259,52 +255,6 @@ function MistakePatternsContent() {
     }
   };
 
-  const handleScanBatch = async () => {
-    if (scanProgress) return;
-    const targets = games.filter((g) => !g.analyzed).slice(0, 20);
-    if (targets.length === 0) return;
-
-    const ctrl = new AbortController();
-    scanAbortRef.current = ctrl;
-    setScanProgress({ done: 0, total: targets.length });
-
-    for (let i = 0; i < targets.length; i++) {
-      if (ctrl.signal.aborted) break;
-      const g = targets[i];
-      setScanProgress({ done: i, total: targets.length });
-      try {
-        const res = await analyzeGameWithStockfish(g, nodesMap, {
-          depth: 10,
-          multiPv: 1,
-          signal: ctrl.signal,
-        });
-        await db.games.put({
-          ...g,
-          analyzed: true,
-          reviewDepth: res.reviewDepth,
-          whiteAccuracy: res.whiteAccuracy,
-          blackAccuracy: res.blackAccuracy,
-          userAccuracy: res.userAccuracy,
-          estimatedWhiteElo: res.estimatedWhiteElo,
-          estimatedBlackElo: res.estimatedBlackElo,
-          maxUserEvalCp: res.maxUserEvalCp,
-          minUserEvalCp: res.minUserEvalCp,
-          counts: res.counts,
-          reviewMoves: res.plies,
-        });
-        if (res.extractedBlunders.length > 0) {
-          await db.personalBlunders.bulkPut(res.extractedBlunders);
-        }
-      } catch {
-        if (ctrl.signal.aborted) break;
-      }
-    }
-
-    setScanProgress(null);
-    scanAbortRef.current = null;
-    await loadData(username);
-  };
-
   const totalPhaseMistakes =
     habits.phaseMistakes.opening +
     habits.phaseMistakes.middlegame +
@@ -351,49 +301,42 @@ function MistakePatternsContent() {
             </button>
           </div>
 
-          {scanProgress ? (
-            <div
+          {scanState ? (
+            <span
               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs tabular-nums"
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
               <Cpu className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
               <span>
-                Scanning {scanProgress.done + 1}/{scanProgress.total}
+                Scanning {scanState.done + 1}/{scanState.total}
               </span>
-              <button
-                type="button"
-                onClick={() => scanAbortRef.current?.abort()}
-                className="opacity-70 hover:opacity-100 cursor-pointer"
-                aria-label="Cancel scan"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            </span>
           ) : (
             unanalyzedCount > 0 && (
-              <button
-                type="button"
-                onClick={handleScanBatch}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-              >
-                <Cpu className="w-3.5 h-3.5" />
-                <span>Scan {Math.min(20, unanalyzedCount)} Games</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => startScan({ scope: "all", kind: "full" })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  <span className="tabular-nums">Scan All Games ({unanalyzedCount})</span>
+                </button>
+                {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedCount && (
+                  <button
+                    type="button"
+                    onClick={() => startScan({ scope: "3m", kind: "full" })}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer"
+                    style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                  >
+                    <span className="tabular-nums">Last 3 Months ({unanalyzed3mCount})</span>
+                  </button>
+                )}
+              </>
             )
           )}
         </div>
       </header>
-
-      {scanProgress && (
-        <div className="h-1 rounded-full overflow-hidden" style={{ backgroundColor: "var(--surface)" }}>
-          <div
-            className="h-full bg-emerald-500 transition-all duration-200"
-            style={{
-              width: `${Math.max(5, Math.round((scanProgress.done / Math.max(1, scanProgress.total)) * 100))}%`,
-            }}
-          />
-        </div>
-      )}
 
       {/* TAB 1: TACTICAL MOTIFS (PRIMARY) */}
       {view === "motifs" && (
@@ -408,15 +351,28 @@ function MistakePatternsContent() {
                 Run a fast Stockfish scan on your synced games to classify recurring blunders into Hanging Pieces, Forks, Pins, Back-Rank threats, and more.
               </p>
               {unanalyzedCount > 0 && (
-                <button
-                  type="button"
-                  disabled={Boolean(scanProgress)}
-                  onClick={handleScanBatch}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
-                >
-                  <Cpu className="w-3.5 h-3.5" />
-                  <span>Scan {Math.min(20, unanalyzedCount)} Games</span>
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(scanState)}
+                    onClick={() => startScan({ scope: "all", kind: "full" })}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span className="tabular-nums">Scan All Games ({unanalyzedCount})</span>
+                  </button>
+                  {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedCount && (
+                    <button
+                      type="button"
+                      disabled={Boolean(scanState)}
+                      onClick={() => startScan({ scope: "3m", kind: "full" })}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer disabled:opacity-50"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      <span className="tabular-nums">Last 3 Months ({unanalyzed3mCount})</span>
+                    </button>
+                  )}
+                </div>
               )}
             </section>
           ) : (

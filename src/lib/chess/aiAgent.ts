@@ -125,7 +125,7 @@ export async function runLocalChessAi(
       return {
         text: `None of ${username}'s ${games.length} synced games have Stockfish evaluations yet, so I can't measure exact +${thresholdPawns} eval peaks yet.`,
         bullets: [
-          "Click 'Fast-Scan Last 20' on the Dashboard or Games & Review page to analyze your recent games in ~25 seconds.",
+          "Click 'Scan All Games' (default) or 'Last 3 Months' on the Scouting Report or Mistake Patterns page to analyze your games.",
           "Once scanned, I can tell you the exact count and open every thrown win in 1 click.",
         ],
         actions: [
@@ -158,7 +158,7 @@ export async function runLocalChessAi(
         analyzed.length < games.length
           ? [
               ...bullets,
-              `Note: ${games.length - analyzed.length} synced games are not analyzed yet (use Fast-Scan to include them).`,
+              `Note: ${games.length - analyzed.length} synced games are not analyzed yet (use Scan All Games or Last 3 Months to include them).`,
             ]
           : bullets,
       actions,

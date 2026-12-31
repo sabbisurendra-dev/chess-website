@@ -123,7 +123,7 @@ export default function GuidePage() {
         <ul className="text-xs space-y-1.5 list-disc pl-4 leading-relaxed" style={{ color: "var(--muted)" }}>
           <li><strong>Switch Users Anytime:</strong> Type any Chess.com username in the top bar (or share a link with <code>?user=username</code>) to load their ratings, games, and custom insights.</li>
           <li><strong>Top Opening Leaks:</strong> Visual Win/Draw/Loss bars highlight which openings cost you the most rating so you know what to fix first.</li>
-          <li><strong>Recent Games &amp; Thrown Wins:</strong> Starts with your last 5 games with <em>Show 5 more</em>, date filters, and a <strong>Thrown Wins (+3/+5 → Lost)</strong> pill. Click <em>Fast-Scan Last 20</em> once to scan recent games in ~25 seconds.</li>
+          <li><strong>Recent Games &amp; Thrown Wins:</strong> Filter by date or <strong>Thrown Wins (+3/+5 → Lost)</strong>, and use <em>Scan All Games</em> (default) or <em>Last 3 Months</em> to analyze your games in the browser.</li>
           <li><strong>Board Palettes &amp; Themes:</strong> Toggle Dark/Light mode or cycle <strong>Brown / Slate / Green</strong> boards from the bottom of the left sidebar.</li>
         </ul>
       </section>

@@ -19,7 +19,6 @@ import {
   RotateCcw,
   Save,
   Upload,
-  X,
 } from "lucide-react";
 import type {
   BoardArrow,
@@ -40,13 +39,14 @@ import {
   type OpeningEvalDropLeak,
 } from "@/lib/chess/patternMiner";
 import { parseGamePgn } from "@/lib/chess/pgn";
-import { scanOpeningMovesWithStockfish, stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
+import { stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
 import { formatEvalLabel } from "@/lib/chess/classifier";
 import { downloadTextFile } from "@/lib/export/exporters";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { QuickSavePrepModal } from "@/components/chess/QuickSavePrepModal";
 import { ModalDialog } from "@/components/layout/ModalDialog";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
+import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
 interface ExplorerMove {
   uci: string;
@@ -63,6 +63,7 @@ function OpeningLabContent() {
   const initialFen = searchParams.get("fen") || "";
   const initialMovesParam = searchParams.get("moves") || "";
   const { setContextState } = useChessAi();
+  const { username: activeUser, scanState, dataVersion, startScan } = useSyncAndScan();
 
   const [username, setUsername] = useState("ssaabbbbii");
   const [games, setGames] = useState<StoredGame[]>([]);
@@ -92,10 +93,6 @@ function OpeningLabContent() {
   const [arrowsDraft, setArrowsDraft] = useState<BoardArrow[]>([]);
   const [circlesDraft, setCirclesDraft] = useState<BoardCircle[]>([]);
   const [toast, setToast] = useState("");
-
-  // Scan state (Moves 1–10)
-  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
-  const scanAbortRef = useRef<AbortController | null>(null);
 
   // Actions menu & optional master stats / engine
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -158,20 +155,19 @@ function OpeningLabContent() {
   );
 
   useEffect(() => {
-    loadGraph();
+    loadGraph(activeUser);
     const onUserChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ username?: string }>).detail;
       if (detail?.username) loadGraph(detail.username);
     };
-    const onGamesUpdated = () => loadGraph();
+    const onGamesUpdated = () => loadGraph(activeUser);
     window.addEventListener("chess-os-user-changed", onUserChanged);
     window.addEventListener("chess-os-games-updated", onGamesUpdated);
     return () => {
-      scanAbortRef.current?.abort();
       window.removeEventListener("chess-os-user-changed", onUserChanged);
       window.removeEventListener("chess-os-games-updated", onGamesUpdated);
     };
-  }, [loadGraph]);
+  }, [loadGraph, activeUser, dataVersion]);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -242,6 +238,11 @@ function OpeningLabContent() {
     () => games.filter((g) => !g.analyzed && !g.openingScanned && !(g.openingReviewMoves?.length)),
     [games]
   );
+
+  const unscannedOpening3mCount = useMemo(() => {
+    const cutoffSec = Math.floor(Date.now() / 1000) - 90 * 86400;
+    return unscannedOpeningGames.filter((g) => g.endTime >= cutoffSec).length;
+  }, [unscannedOpeningGames]);
 
   const openingScannedCount = useMemo(
     () => games.filter((g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0).length,
@@ -456,44 +457,6 @@ function OpeningLabContent() {
     };
   }, [showEngine, boardSnapshot.fen]);
 
-  const handleScanOpenings = async () => {
-    if (scanProgress) return;
-    const targets = unscannedOpeningGames.slice(0, 30);
-    if (targets.length === 0) return;
-
-    const ctrl = new AbortController();
-    scanAbortRef.current = ctrl;
-    setScanProgress({ done: 0, total: targets.length });
-
-    for (let i = 0; i < targets.length; i++) {
-      if (ctrl.signal.aborted) break;
-      const g = targets[i];
-      setScanProgress({ done: i, total: targets.length });
-      try {
-        const res = await scanOpeningMovesWithStockfish(g, nodesMap, {
-          maxPlies: 20,
-          depth: 10,
-          signal: ctrl.signal,
-        });
-        await db.games.put({
-          ...g,
-          openingScanned: true,
-          openingReviewMoves: res.openingReviewMoves,
-        });
-        if (res.extractedOpeningBlunders.length > 0) {
-          await db.personalBlunders.bulkPut(res.extractedOpeningBlunders);
-        }
-      } catch {
-        if (ctrl.signal.aborted) break;
-      }
-    }
-
-    setScanProgress(null);
-    scanAbortRef.current = null;
-    await loadGraph(username);
-    setToast("Finished scanning moves 1–10. Leaks (-1.5+) are now highlighted.");
-  };
-
   const handleSwitchColor = (c: PlayerColor) => {
     setActiveColor(c);
     setOrientation(c);
@@ -646,34 +609,43 @@ function OpeningLabContent() {
             })}
           </div>
 
-          {scanProgress ? (
-            <div
+          {scanState ? (
+            <span
               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs tabular-nums"
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
               <Cpu className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
               <span>
-                Scanning {scanProgress.done + 1}/{scanProgress.total}
+                Scanning {scanState.done + 1}/{scanState.total}
               </span>
-              <button
-                type="button"
-                onClick={() => scanAbortRef.current?.abort()}
-                className="opacity-70 hover:opacity-100 cursor-pointer"
-                aria-label="Cancel scan"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
+            </span>
           ) : (
             unscannedOpeningGames.length > 0 && (
-              <button
-                type="button"
-                onClick={handleScanOpenings}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-              >
-                <Cpu className="w-3.5 h-3.5" />
-                <span>Scan Moves 1–10 ({Math.min(30, unscannedOpeningGames.length)})</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => startScan({ scope: "all", kind: "openings" })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+                >
+                  <Cpu className="w-3.5 h-3.5" />
+                  <span className="tabular-nums">
+                    Scan All Moves 1–10 ({unscannedOpeningGames.length})
+                  </span>
+                </button>
+                {unscannedOpening3mCount > 0 &&
+                  unscannedOpening3mCount < unscannedOpeningGames.length && (
+                    <button
+                      type="button"
+                      onClick={() => startScan({ scope: "3m", kind: "openings" })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer"
+                      style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                    >
+                      <span className="tabular-nums">
+                        Last 3 Months ({unscannedOpening3mCount})
+                      </span>
+                    </button>
+                  )}
+              </>
             )
           )}
 
@@ -730,17 +702,6 @@ function OpeningLabContent() {
           </div>
         </div>
       </header>
-
-      {scanProgress && (
-        <div className="h-1 rounded-full overflow-hidden" style={{ backgroundColor: "var(--surface)" }}>
-          <div
-            className="h-full bg-emerald-500 transition-all duration-200"
-            style={{
-              width: `${Math.max(5, Math.round((scanProgress.done / Math.max(1, scanProgress.total)) * 100))}%`,
-            }}
-          />
-        </div>
-      )}
 
       {toast && (
         <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200 flex items-center justify-between gap-2">
@@ -1014,17 +975,35 @@ function OpeningLabContent() {
                 >
                   <div className="text-sm font-medium">No opening scans yet</div>
                   <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-                    Scan moves 1–10 across your last 30 games with local Stockfish 19 to uncover every -1.5+ eval drop and deviation from your prep.
+                    Scan moves 1–10 across all loaded games (default) or just the last 3 months with local Stockfish 19 to uncover every -1.5+ eval drop and deviation from your prep.
                   </p>
-                  <button
-                    type="button"
-                    disabled={Boolean(scanProgress) || unscannedOpeningGames.length === 0}
-                    onClick={handleScanOpenings}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
-                  >
-                    <Cpu className="w-3.5 h-3.5" />
-                    <span>Scan Moves 1–10 Across Last {Math.min(30, unscannedOpeningGames.length || 30)} Games</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <button
+                      type="button"
+                      disabled={Boolean(scanState) || unscannedOpeningGames.length === 0}
+                      onClick={() => startScan({ scope: "all", kind: "openings" })}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      <Cpu className="w-3.5 h-3.5" />
+                      <span className="tabular-nums">
+                        Scan All Moves 1–10 ({unscannedOpeningGames.length})
+                      </span>
+                    </button>
+                    {unscannedOpening3mCount > 0 &&
+                      unscannedOpening3mCount < unscannedOpeningGames.length && (
+                        <button
+                          type="button"
+                          disabled={Boolean(scanState)}
+                          onClick={() => startScan({ scope: "3m", kind: "openings" })}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer disabled:opacity-50"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          <span className="tabular-nums">
+                            Last 3 Months ({unscannedOpening3mCount})
+                          </span>
+                        </button>
+                      )}
+                  </div>
                 </div>
               ) : filteredDrops.length === 0 ? (
                 <div

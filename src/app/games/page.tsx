@@ -37,7 +37,6 @@ import type {
   StoredGame,
 } from "@/types/chess";
 import { db, ensureSeeded } from "@/lib/storage/db";
-import { syncChessComGames } from "@/lib/storage/sync";
 import { analyzeGameWithStockfish, stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
 import {
   CLASSIFICATION_META,
@@ -59,6 +58,7 @@ import { EvalBar } from "@/components/chess/EvalBar";
 import { EvalGraph } from "@/components/chess/EvalGraph";
 import { QuickSavePrepModal } from "@/components/chess/QuickSavePrepModal";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
+import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
 const PIECE_UNICODE: Record<string, string> = {
   q: "♛",
@@ -90,6 +90,7 @@ function GamesContent() {
   const paramUser = searchParams.get("user")?.trim().toLowerCase() || "";
 
   const { setContextState, registerJumpHandler, askAi } = useChessAi();
+  const { scanState, startScan, dataVersion } = useSyncAndScan();
 
   const [tab, setTab] = useState<"library" | "tree" | "patterns" | "paste">(
     initialTab === "tree" || initialTab === "patterns" || initialTab === "paste" ? initialTab : "library"
@@ -116,7 +117,6 @@ function GamesContent() {
   const [analyzingGame, setAnalyzingGame] = useState(false);
   const [analyzingDepthLabel, setAnalyzingDepthLabel] = useState("Depth 14");
   const [analyzeProgress, setAnalyzeProgress] = useState({ done: 0, total: 0 });
-  const [batchProgress, setBatchProgress] = useState<string | null>(null);
   const [liveEngineEnabled, setLiveEngineEnabled] = useState(false);
   const [liveEval, setLiveEval] = useState<PositionEvalResult | null>(null);
   const [toast, setToast] = useState("");
@@ -168,13 +168,6 @@ function GamesContent() {
       setGames(loadedGames);
 
       if (loadedGames.length === 0) {
-        await syncChessComGames({ username: u, mode: "recent", recentMonthCount: 2 }).catch(() => {});
-        const fresh = await db.games.where("username").equals(u).reverse().sortBy("endTime");
-        setGames(fresh);
-        if (fresh[0]) {
-          setSelectedGame(fresh[0]);
-          setOrientation(fresh[0].userColor);
-        }
         return;
       }
 
@@ -215,7 +208,7 @@ function GamesContent() {
       window.removeEventListener("chess-os-user-changed", onUserChanged);
       analyzeAbortRef.current?.abort();
     };
-  }, [loadData]);
+  }, [loadData, dataVersion]);
 
   // Filtered library
   const filteredGames = useMemo(() => {
@@ -413,48 +406,6 @@ function GamesContent() {
     } finally {
       setAnalyzingGame(false);
     }
-  };
-
-  const handleBatchScan = async (limit = 20) => {
-    if (batchProgress || analyzingGame) return;
-    const targets = games.filter((g) => !g.analyzed).slice(0, limit);
-    if (targets.length === 0) {
-      setToast("All synced games are already analyzed!");
-      return;
-    }
-    let blundersAdded = 0;
-    for (let i = 0; i < targets.length; i++) {
-      const g = targets[i];
-      setBatchProgress(`Scanning ${i + 1}/${targets.length} (vs ${g.opponentName})...`);
-      try {
-        const res = await analyzeGameWithStockfish(g, nodesMap, { depth: 10, multiPv: 1 });
-        const updated: StoredGame = {
-          ...g,
-          analyzed: true,
-          reviewDepth: res.reviewDepth,
-          whiteAccuracy: res.whiteAccuracy,
-          blackAccuracy: res.blackAccuracy,
-          userAccuracy: res.userAccuracy,
-          estimatedWhiteElo: res.estimatedWhiteElo,
-          estimatedBlackElo: res.estimatedBlackElo,
-          maxUserEvalCp: res.maxUserEvalCp,
-          minUserEvalCp: res.minUserEvalCp,
-          counts: res.counts,
-          reviewMoves: res.plies,
-        };
-        await db.games.put(updated);
-        if (res.extractedBlunders.length > 0) {
-          await db.personalBlunders.bulkPut(res.extractedBlunders);
-          blundersAdded += res.extractedBlunders.length;
-        }
-        setGames((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
-        setSelectedGame((prev) => (prev?.id === updated.id ? updated : prev));
-      } catch {
-        // continue
-      }
-    }
-    setBatchProgress(null);
-    setToast(`Fast-Scan finished (${targets.length} games). Added ${blundersAdded} puzzles to Tactics!`);
   };
 
   const handleBoardMove = async (mv: { from: string; to: string; promotion?: string; san: string; uci: string }) => {
@@ -1465,16 +1416,32 @@ function GamesContent() {
                 </select>
               </div>
 
-              <button
-                type="button"
-                onClick={() => handleBatchScan(20)}
-                disabled={Boolean(batchProgress) || analyzingGame}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold hover:bg-white/5 cursor-pointer disabled:opacity-50"
-                style={{ borderColor: "var(--border)" }}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${batchProgress ? "animate-spin" : ""}`} />
-                <span>{batchProgress || "Fast-Scan Last 20 Unanalyzed"}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => startScan({ scope: "all", kind: "full" })}
+                  disabled={Boolean(scanState) || analyzingGame}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${scanState ? "animate-spin" : ""}`} />
+                  <span>
+                    {scanState
+                      ? `Scanning ${scanState.done + 1}/${scanState.total}`
+                      : "Scan All Games"}
+                  </span>
+                </button>
+                {!scanState && (
+                  <button
+                    type="button"
+                    onClick={() => startScan({ scope: "3m", kind: "full" })}
+                    disabled={analyzingGame}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer disabled:opacity-50"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    Last 3 Months
+                  </button>
+                )}
+              </div>
             </div>
 
             {/* Smart Filter Pills */}
@@ -1521,7 +1488,7 @@ function GamesContent() {
                     <tr>
                       <td colSpan={7} className="text-center py-8 text-xs" style={{ color: "var(--muted)" }}>
                         {smartFilter === "thrown"
-                          ? "No analyzed Thrown Wins found yet. Click 'Fast-Scan Last 20 Unanalyzed' above to detect +3/+5 games you lost."
+                          ? "No analyzed Thrown Wins found yet. Click 'Scan All Games' or 'Last 3 Months' above to detect +3/+5 games you lost."
                           : "No games match the current filters."}
                       </td>
                     </tr>

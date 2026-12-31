@@ -306,31 +306,159 @@ class StockfishController {
 export const stockfishEngine = new StockfishController();
 
 /**
- * Evaluates a batch of FEN positions in parallel using a pool of Stockfish WASM workers.
+ * Lightweight in-memory FEN evaluation cache keyed by normalized FEN + depth + multiPv.
+ * Eliminates thousands of redundant opening/transposition evaluations during batch scans.
+ */
+const MAX_EVAL_CACHE_SIZE = 6000;
+const evalCache = new Map<string, PositionEvalResult>();
+
+function cacheKeyForEval(fen: string, depth: number, multiPv: number): string {
+  return `${normalizeFen(fen)}|d${depth}|pv${multiPv}`;
+}
+
+function getCachedEval(fen: string, depth: number, multiPv: number): PositionEvalResult | undefined {
+  const key = cacheKeyForEval(fen, depth, multiPv);
+  const hit = evalCache.get(key);
+  if (!hit) return undefined;
+  // Refresh LRU order
+  evalCache.delete(key);
+  evalCache.set(key, hit);
+  return { ...hit, fen };
+}
+
+function setCachedEval(fen: string, depth: number, multiPv: number, res: PositionEvalResult): void {
+  const key = cacheKeyForEval(fen, depth, multiPv);
+  if (evalCache.size >= MAX_EVAL_CACHE_SIZE) {
+    const oldest = evalCache.keys().next().value;
+    if (oldest) evalCache.delete(oldest);
+  }
+  evalCache.set(key, { ...res, fen });
+}
+
+class BatchWorkerPool {
+  private workers: Worker[] = [];
+  private initPromise: Promise<Worker[]> | null = null;
+
+  public async acquire(targetCount: number, signal?: AbortSignal): Promise<Worker[]> {
+    if (this.workers.length >= targetCount) return this.workers.slice(0, targetCount);
+    if (this.initPromise) {
+      await this.initPromise;
+      if (this.workers.length >= targetCount) return this.workers.slice(0, targetCount);
+    }
+
+    this.initPromise = (async () => {
+      while (this.workers.length < targetCount) {
+        if (signal?.aborted) break;
+        try {
+          const w = await createStockfishWorker();
+          this.workers.push(w);
+        } catch {
+          if (this.workers.length === 0) {
+            throw new Error("Could not initialize Stockfish worker pool.");
+          }
+          break;
+        }
+      }
+      return this.workers;
+    })();
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+    return this.workers.slice(0, targetCount);
+  }
+
+  public stopAll(): void {
+    for (const w of this.workers) {
+      try {
+        w.postMessage("stop");
+      } catch {}
+    }
+  }
+
+  public dispose(): void {
+    for (const w of this.workers) {
+      try {
+        w.postMessage("stop");
+        w.terminate();
+      } catch {}
+    }
+    this.workers = [];
+  }
+}
+
+const sharedBatchPool = new BatchWorkerPool();
+
+export function disposeBatchStockfishPool(): void {
+  sharedBatchPool.dispose();
+}
+
+/**
+ * Evaluates a batch of FEN positions in parallel using a persistent Stockfish WASM worker pool
+ * with cross-game FEN deduplication and caching for 3x–10x faster full-history scans.
  */
 async function evaluatePositionsInPool(
   tasks: { fen: string; multiPv: number }[],
   options: {
     depth: number;
     concurrency?: number;
+    reusePool?: boolean;
     signal?: AbortSignal;
     onProgress?: (completed: number, total: number) => void;
   }
 ): Promise<PositionEvalResult[]> {
-  const { depth, signal, onProgress } = options;
-  const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-  const targetWorkers = Math.min(Math.max(2, hw - 1), options.concurrency ?? 3, Math.max(1, tasks.length));
+  const { depth, signal, onProgress, reusePool = false } = options;
+  const results: PositionEvalResult[] = new Array(tasks.length);
+  const uncachedIndices: number[] = [];
+  const seenUncachedByKey = new Map<string, number[]>();
+  const uniqueWorkIndices: number[] = [];
+  let completed = 0;
 
-  const workers: Worker[] = [];
-  for (let i = 0; i < targetWorkers; i++) {
-    if (signal?.aborted) break;
-    try {
-      const w = await createStockfishWorker();
-      workers.push(w);
-    } catch {
-      // If creating additional workers fails, proceed with whatever workers succeeded
-      if (workers.length === 0 && i === targetWorkers - 1) {
-        throw new Error("Could not initialize Stockfish worker pool.");
+  // 1. Serve hits from cross-game cache & deduplicate repeated FENs inside this batch
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    const cached = getCachedEval(t.fen, depth, t.multiPv);
+    if (cached) {
+      results[i] = cached;
+      completed++;
+      continue;
+    }
+    const key = cacheKeyForEval(t.fen, depth, t.multiPv);
+    const group = seenUncachedByKey.get(key);
+    if (group) {
+      group.push(i);
+    } else {
+      seenUncachedByKey.set(key, [i]);
+      uniqueWorkIndices.push(i);
+      uncachedIndices.push(i);
+    }
+  }
+
+  if (completed > 0) {
+    onProgress?.(completed, tasks.length);
+  }
+  if (uniqueWorkIndices.length === 0) {
+    return results;
+  }
+
+  const hw = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
+  const desired = Math.min(Math.max(2, hw - 1), options.concurrency ?? 4, uniqueWorkIndices.length);
+
+  let workers: Worker[];
+  if (reusePool) {
+    workers = await sharedBatchPool.acquire(desired, signal);
+  } else {
+    workers = [];
+    for (let i = 0; i < desired; i++) {
+      if (signal?.aborted) break;
+      try {
+        workers.push(await createStockfishWorker());
+      } catch {
+        if (workers.length === 0 && i === desired - 1) {
+          throw new Error("Could not initialize Stockfish worker pool.");
+        }
       }
     }
   }
@@ -339,51 +467,65 @@ async function evaluatePositionsInPool(
     throw new Error("Analysis cancelled.");
   }
 
-  const results: PositionEvalResult[] = new Array(tasks.length);
   let nextIdx = 0;
-  let completed = 0;
 
-  const cleanupWorkers = () => {
-    for (const w of workers) {
-      try {
-        w.postMessage("stop");
-        w.terminate();
-      } catch {}
+  const onAbort = () => {
+    if (reusePool) {
+      sharedBatchPool.stopAll();
+    } else {
+      for (const w of workers) {
+        try {
+          w.postMessage("stop");
+          w.terminate();
+        } catch {}
+      }
     }
   };
 
   if (signal) {
-    signal.addEventListener("abort", cleanupWorkers, { once: true });
+    signal.addEventListener("abort", onAbort, { once: true });
   }
 
   try {
     await Promise.all(
       workers.map(async (worker) => {
-        while (nextIdx < tasks.length) {
+        while (nextIdx < uniqueWorkIndices.length) {
           if (signal?.aborted) {
             throw new Error("Analysis cancelled.");
           }
-          const idx = nextIdx++;
-          const task = tasks[idx];
+          const taskIdx = uniqueWorkIndices[nextIdx++];
+          const task = tasks[taskIdx];
           const res = await runWorkerEval(worker, task.fen, {
             depth,
             multiPv: task.multiPv,
-            timeoutMs: depth >= 18 ? 28000 : 16000,
+            timeoutMs: depth >= 18 ? 28000 : depth >= 12 ? 14000 : 8000,
           });
           if (signal?.aborted) {
             throw new Error("Analysis cancelled.");
           }
-          results[idx] = res;
-          completed++;
+          setCachedEval(task.fen, depth, task.multiPv, res);
+          const key = cacheKeyForEval(task.fen, depth, task.multiPv);
+          const group = seenUncachedByKey.get(key) || [taskIdx];
+          for (const gi of group) {
+            results[gi] = { ...res, fen: tasks[gi].fen };
+            completed++;
+          }
           onProgress?.(completed, tasks.length);
         }
       })
     );
   } finally {
     if (signal) {
-      signal.removeEventListener("abort", cleanupWorkers);
+      signal.removeEventListener("abort", onAbort);
     }
-    cleanupWorkers();
+    if (!reusePool) {
+      for (const w of workers) {
+        try {
+          w.postMessage("stop");
+          w.terminate();
+        } catch {}
+      }
+    }
   }
 
   return results;
@@ -415,6 +557,7 @@ export async function analyzeGameWithStockfish(
     depth?: number;
     multiPv?: number;
     concurrency?: number;
+    reusePool?: boolean;
     onProgress?: (completedPlies: number, totalPlies: number) => void;
     signal?: AbortSignal;
   }
@@ -492,7 +635,8 @@ export async function analyzeGameWithStockfish(
 
   const evals = await evaluatePositionsInPool(evalTasks, {
     depth,
-    concurrency: options?.concurrency ?? 3,
+    concurrency: options?.concurrency ?? 4,
+    reusePool: options?.reusePool ?? false,
     signal: options?.signal,
     onProgress: (done, total) => {
       options?.onProgress?.(Math.min(done, totalPlies), Math.max(1, totalPlies));
@@ -719,6 +863,7 @@ export async function scanOpeningMovesWithStockfish(
     maxPlies?: number;
     depth?: number;
     concurrency?: number;
+    reusePool?: boolean;
     signal?: AbortSignal;
   }
 ): Promise<{
@@ -783,7 +928,8 @@ export async function scanOpeningMovesWithStockfish(
 
   const evals = await evaluatePositionsInPool(evalTasks, {
     depth,
-    concurrency: options?.concurrency ?? 3,
+    concurrency: options?.concurrency ?? 4,
+    reusePool: options?.reusePool ?? false,
     signal: options?.signal,
   });
 

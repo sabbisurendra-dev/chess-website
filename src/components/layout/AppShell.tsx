@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -25,10 +25,11 @@ import {
   X,
 } from "lucide-react";
 import { db, ensureSeeded } from "@/lib/storage/db";
-import { syncChessComGames, type SyncProgress } from "@/lib/storage/sync";
 import { ChessAiProvider, useChessAi } from "@/components/ai/ChessAiProvider";
 import { ChessAiDrawer } from "@/components/ai/ChessAiDrawer";
 import { ModalDialog } from "@/components/layout/ModalDialog";
+import { HistoryStatusBanner } from "@/components/layout/HistoryStatusBanner";
+import { SyncAndScanProvider, useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
 const PRIMARY_NAV = [
   { href: "/", label: "Scouting Report", icon: Target },
@@ -68,24 +69,26 @@ function BoardSwatch({ palette }: { palette: "brown" | "slate" | "green" }) {
 function AppShellInner({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const { setOpen: setAiOpen } = useChessAi();
+  const {
+    username,
+    gamesCount,
+    syncedMonthsCount,
+    totalArchivesAvailable,
+    syncState,
+    syncError,
+    startSync,
+    pauseSync,
+  } = useSyncAndScan();
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(() =>
     MORE_ROUTES.some((r) => pathname === r || pathname.startsWith(`${r}/`))
   );
-  const [username, setUsername] = useState("ssaabbbbii");
-  const [inputUser, setInputUser] = useState("ssaabbbbii");
+  const [inputUser, setInputUser] = useState(username);
   const [theme, setTheme] = useState<"dark" | "light" | "system">("dark");
   const [boardTheme, setBoardTheme] = useState<"brown" | "slate" | "green">("green");
   const [dueCount, setDueCount] = useState(0);
-  const [archivesCount, setArchivesCount] = useState(0);
-  const [gamesCount, setGamesCount] = useState(0);
-
-  // Account & Sync Modal
   const [syncModalOpen, setSyncModalOpen] = useState(false);
-  const [syncState, setSyncState] = useState<SyncProgress | null>(null);
-  const [syncError, setSyncError] = useState("");
-  const abortRef = useRef<AbortController | null>(null);
 
   const applyHtmlTheme = (t: "dark" | "light" | "system", b: "brown" | "slate" | "green") => {
     const html = document.documentElement;
@@ -98,6 +101,10 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
   };
 
   useEffect(() => {
+    setInputUser(username);
+  }, [username]);
+
+  useEffect(() => {
     if (MORE_ROUTES.some((r) => pathname === r || pathname.startsWith(`${r}/`))) {
       setMoreOpen(true);
     }
@@ -105,88 +112,27 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     let mounted = true;
-    const loadShell = async () => {
+    const loadAppearance = async () => {
       await ensureSeeded();
       const s = await db.settings.get("singleton");
-      const u = (s?.chessComUsername || "ssaabbbbii").toLowerCase();
       const nowIso = new Date().toISOString();
-      const [due, cached, gCount] = await Promise.all([
-        db.drillCards.where("due").belowOrEqual(nowIso).count(),
-        db.profileCache.get(u),
-        db.games.where("username").equals(u).count(),
-      ]);
+      const due = await db.drillCards.where("due").belowOrEqual(nowIso).count();
       if (!mounted) return;
-      setUsername(u);
-      setInputUser(u);
       setTheme(s?.theme || "dark");
       setBoardTheme(s?.boardTheme || "green");
       applyHtmlTheme(s?.theme || "dark", s?.boardTheme || "green");
       setDueCount(due);
-      setArchivesCount(cached?.archives?.length || 0);
-      setGamesCount(gCount);
     };
 
-    loadShell();
+    loadAppearance();
 
-    const onUserChanged = (e: Event) => {
-      const detail = (e as CustomEvent<{ username?: string }>).detail;
-      if (detail?.username) {
-        const clean = detail.username.toLowerCase();
-        setUsername(clean);
-        setInputUser(clean);
-        db.games.where("username").equals(clean).count().then(setGamesCount).catch(() => {});
-      }
-    };
-    const onGamesUpdated = () => {
-      loadShell();
-    };
-    const onOpenSync = () => {
-      setSyncModalOpen(true);
-    };
-    window.addEventListener("chess-os-user-changed", onUserChanged);
-    window.addEventListener("chess-os-games-updated", onGamesUpdated);
+    const onOpenSync = () => setSyncModalOpen(true);
     window.addEventListener("chess-scout-open-sync", onOpenSync);
     return () => {
       mounted = false;
-      window.removeEventListener("chess-os-user-changed", onUserChanged);
-      window.removeEventListener("chess-os-games-updated", onGamesUpdated);
       window.removeEventListener("chess-scout-open-sync", onOpenSync);
     };
   }, [pathname]);
-
-  const runSync = async (targetUser: string, mode: "recent" | "full") => {
-    const clean = targetUser.trim().toLowerCase();
-    if (!clean) return;
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    setSyncError("");
-    try {
-      await db.settings.update("singleton", { chessComUsername: clean });
-      setUsername(clean);
-      window.dispatchEvent(new CustomEvent("chess-os-user-changed", { detail: { username: clean } }));
-      await syncChessComGames({
-        username: clean,
-        mode,
-        recentMonthCount: 3,
-        signal: ctrl.signal,
-        onProgress: (p) => setSyncState(p),
-      });
-      const [cached, gCount] = await Promise.all([
-        db.profileCache.get(clean),
-        db.games.where("username").equals(clean).count(),
-      ]);
-      setArchivesCount(cached?.archives?.length || 0);
-      setGamesCount(gCount);
-      window.dispatchEvent(new CustomEvent("chess-os-games-updated", { detail: { username: clean } }));
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        setSyncError(err instanceof Error ? err.message : "Sync failed.");
-      }
-    } finally {
-      setSyncState(null);
-    }
-  };
 
   const cycleTheme = async () => {
     const order: ("dark" | "light" | "system")[] = ["dark", "light", "system"];
@@ -440,6 +386,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
 
       {/* Main Content */}
       <main className="flex-1 min-w-0 px-4 py-5 md:px-8 md:py-7 max-w-[1280px] w-full mx-auto">
+        <HistoryStatusBanner />
         {children}
       </main>
 
@@ -453,7 +400,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await runSync(inputUser, "recent");
+              await startSync({ username: inputUser, mode: "full" });
             }}
             className="space-y-2"
           >
@@ -474,8 +421,14 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 disabled={Boolean(syncState)}
                 className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
               >
-                Switch &amp; Sync
+                Switch &amp; Load
               </button>
+            </div>
+            <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+              Loaded: {gamesCount} games
+              {totalArchivesAvailable > 0
+                ? ` · ${syncedMonthsCount}/${totalArchivesAvailable} monthly archives`
+                : ""}
             </div>
           </form>
 
@@ -483,22 +436,25 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               disabled={Boolean(syncState)}
-              onClick={() => runSync(username, "recent")}
-              className="flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer disabled:opacity-50"
-              style={{ borderColor: "var(--border)" }}
+              onClick={() => startSync({ username: inputUser, mode: "full" })}
+              className="flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncState ? "animate-spin" : ""}`} />
-              <span>Sync Latest (3 months)</span>
+              <History className="w-3.5 h-3.5" />
+              <span>
+                {totalArchivesAvailable > 0
+                  ? `Load Entire History (All ${totalArchivesAvailable} Months)`
+                  : "Load Entire History"}
+              </span>
             </button>
             <button
               type="button"
               disabled={Boolean(syncState)}
-              onClick={() => runSync(username, "full")}
+              onClick={() => startSync({ username: inputUser, mode: "recent" })}
               className="flex items-center justify-center gap-2 px-3 py-2 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer disabled:opacity-50"
               style={{ borderColor: "var(--border)" }}
             >
-              <History className="w-3.5 h-3.5" />
-              <span>Sync All Archives ({archivesCount || "..."})</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${syncState ? "animate-spin" : ""}`} />
+              <span>Load Last 3 Months</span>
             </button>
           </div>
 
@@ -507,16 +463,12 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               className="rounded-lg border p-3 space-y-1.5"
               style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
             >
-              <div className="flex items-center justify-between text-xs">
-                <span>
-                  {syncState.phase === "profile"
-                    ? `Fetching archives for @${username}...`
-                    : `${syncState.currentMonthLabel || ""} (${syncState.completedMonths}/${syncState.totalMonths}) · ${syncState.gamesAdded} games`}
-                </span>
+              <div className="flex items-center justify-between text-xs gap-2">
+                <span className="tabular-nums">{syncState.statusText}</span>
                 <button
                   type="button"
-                  onClick={() => abortRef.current?.abort()}
-                  className="text-emerald-400 hover:underline cursor-pointer"
+                  onClick={pauseSync}
+                  className="text-emerald-400 hover:underline cursor-pointer shrink-0"
                 >
                   Pause
                 </button>
@@ -579,9 +531,11 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   return (
-    <ChessAiProvider>
-      <AppShellInner>{children}</AppShellInner>
-      <ChessAiDrawer />
-    </ChessAiProvider>
+    <SyncAndScanProvider>
+      <ChessAiProvider>
+        <AppShellInner>{children}</AppShellInner>
+        <ChessAiDrawer />
+      </ChessAiProvider>
+    </SyncAndScanProvider>
   );
 }

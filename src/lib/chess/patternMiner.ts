@@ -1093,7 +1093,14 @@ export function buildScoutingReport(
   });
   const motifData = mineTacticalMotifs(games, storedBlunders);
   const freqs = computeOpeningFrequencies(games, families, openings);
-  const leaks = detectOpeningLeaks(games, 3);
+  const minMeaningfulGames =
+    games.length >= 200
+      ? Math.max(8, Math.round(games.length * 0.02))
+      : games.length >= 50
+        ? 5
+        : 3;
+  const leaks = detectOpeningLeaks(games, minMeaningfulGames);
+  const fallbackLeaks = leaks.length > 0 ? leaks : detectOpeningLeaks(games, 3);
 
   const openingScannedCount = games.filter(
     (g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0
@@ -1102,14 +1109,23 @@ export function buildScoutingReport(
   const strengths: ScoutingInsightItem[] = [];
   const weaknesses: ScoutingInsightItem[] = [];
 
-  // Best-performing opening (min 3 games)
-  const bestOpenings = freqs.userMostPlayed
-    .filter((o) => o.games >= 3 && o.winRate >= 52)
-    .sort((a, b) => b.winRate - a.winRate || b.games - a.games);
-  if (bestOpenings[0]) {
-    const o = bestOpenings[0];
+  // Frequency-weighted best-performing openings (so 4-game anomalies never outrank core lines)
+  const qualifyingBest = freqs.userMostPlayed.filter(
+    (o) => o.games >= minMeaningfulGames && o.winRate >= 52
+  );
+  const bestPool =
+    qualifyingBest.length > 0
+      ? qualifyingBest
+      : freqs.userMostPlayed.filter((o) => o.games >= 3 && o.winRate >= 52);
+  const bestOpenings = bestPool.sort(
+    (a, b) =>
+      (b.winRate - 50) * Math.sqrt(b.games) - (a.winRate - 50) * Math.sqrt(a.games) ||
+      b.games - a.games
+  );
+
+  for (const o of bestOpenings.slice(0, 2)) {
     strengths.push({
-      id: "best-opening",
+      id: `best-opening-${o.userColor}-${o.ecoSlug}`,
       title: o.ecoName,
       metric: `${o.winRate}% win`,
       detail: `${o.games} games as ${o.userColor === "white" ? "White" : "Black"} (${o.wins}W-${o.draws}D-${o.losses}L)`,
@@ -1166,8 +1182,12 @@ export function buildScoutingReport(
 
   // Best time control
   const bestTc = Object.entries(habits.byTimeClass)
-    .filter(([, s]) => s.games >= 3 && s.winRate >= 50)
-    .sort(([, a], [, b]) => b.winRate - a.winRate || b.games - a.games)[0];
+    .filter(([, s]) => s.games >= Math.min(minMeaningfulGames, 5) && s.winRate >= 50)
+    .sort(
+      ([, a], [, b]) =>
+        (b.winRate - 50) * Math.sqrt(b.games) - (a.winRate - 50) * Math.sqrt(a.games) ||
+        b.games - a.games
+    )[0];
   if (bestTc && strengths.length < 4) {
     strengths.push({
       id: "best-tc",
@@ -1179,7 +1199,7 @@ export function buildScoutingReport(
     });
   }
 
-  // Weaknesses (prioritize -1.5+ opening leaks and tactical motifs)
+  // Weaknesses (frequency-weighted opening leaks + -1.5+ eval drops + tactical motifs)
   if (openingDrops.length > 0) {
     const topDrop = openingDrops[0];
     const encodedMoves = encodeURIComponent(topDrop.movesBeforeSan.join(","));
@@ -1191,13 +1211,15 @@ export function buildScoutingReport(
       href: `/openings?color=${topDrop.userColor}&fen=${encodeURIComponent(topDrop.fenBefore)}&moves=${encodedMoves}`,
       cta: "Fix in Lab →",
     });
-  } else if (leaks[0]) {
+  }
+  if (fallbackLeaks[0] && weaknesses.length < 4) {
+    const l = fallbackLeaks[0];
     weaknesses.push({
-      id: "top-winrate-leak",
-      title: `${leaks[0].ecoName}`,
-      metric: `${leaks[0].winRate}% win`,
-      detail: `${leaks[0].games} games as ${leaks[0].userColor} (${leaks[0].wins}W-${leaks[0].draws}D-${leaks[0].losses}L).`,
-      href: `/openings?color=${leaks[0].userColor}`,
+      id: `top-winrate-leak-${l.userColor}-${l.ecoSlug}`,
+      title: l.ecoName,
+      metric: `${l.winRate}% win`,
+      detail: `${l.games} games as ${l.userColor} (${l.wins}W-${l.draws}D-${l.losses}L).`,
+      href: `/openings?color=${l.userColor}`,
       cta: "Inspect line →",
     });
   }

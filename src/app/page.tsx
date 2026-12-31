@@ -1,9 +1,8 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
-import { ArrowRight, Cpu, RefreshCw, X } from "lucide-react";
+import { ArrowRight, Cpu, RefreshCw } from "lucide-react";
 import type {
   OpeningSummary,
   PatternFamily,
@@ -12,17 +11,22 @@ import type {
   StoredGame,
 } from "@/types/chess";
 import { db, ensureSeeded } from "@/lib/storage/db";
-import { syncChessComGames } from "@/lib/storage/sync";
-import { analyzeGameWithStockfish } from "@/lib/chess/stockfish";
 import { buildScoutingReport } from "@/lib/chess/patternMiner";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
+import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
 function ScoutingReportContent() {
-  const searchParams = useSearchParams();
-  const paramUser = searchParams.get("user")?.trim().toLowerCase() || "";
   const { setContextState } = useChessAi();
+  const {
+    username,
+    syncedMonthsCount,
+    totalArchivesAvailable,
+    syncState,
+    scanState,
+    dataVersion,
+    startScan,
+  } = useSyncAndScan();
 
-  const [username, setUsername] = useState("ssaabbbbii");
   const [games, setGames] = useState<StoredGame[]>([]);
   const [families, setFamilies] = useState<PatternFamily[]>([]);
   const [openings, setOpenings] = useState<OpeningSummary[]>([]);
@@ -31,15 +35,10 @@ function ScoutingReportContent() {
   const [loading, setLoading] = useState(true);
   const [timeframe, setTimeframe] = useState<"all" | "90d" | "30d">("all");
 
-  const [autoSyncMsg, setAutoSyncMsg] = useState<string | null>(null);
-  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
-  const scanAbortRef = useRef<AbortController | null>(null);
-
   const loadLocal = useCallback(async (explicitUser?: string) => {
     await ensureSeeded();
     const s = await db.settings.get("singleton");
     const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
-    setUsername(u);
 
     const [userGames, fams, ops, nodes, bls] = await Promise.all([
       db.games.where("username").equals(u).reverse().sortBy("endTime"),
@@ -55,45 +54,14 @@ function ScoutingReportContent() {
     setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
     setBlunders(bls);
     setLoading(false);
-
-    return { user: u, gameCount: userGames.length };
   }, []);
 
   useEffect(() => {
-    let mounted = true;
-    (async () => {
-      await ensureSeeded();
-      if (paramUser) {
-        await db.settings.update("singleton", { chessComUsername: paramUser });
-        window.dispatchEvent(
-          new CustomEvent("chess-os-user-changed", { detail: { username: paramUser } })
-        );
-      }
-      const info = await loadLocal(paramUser || undefined);
-      if (!mounted) return;
-      if (info.gameCount === 0) {
-        setAutoSyncMsg(`Syncing latest games for @${info.user}...`);
-        try {
-          await syncChessComGames({
-            username: info.user,
-            mode: "recent",
-            recentMonthCount: 3,
-          });
-          if (mounted) {
-            await loadLocal(info.user);
-            window.dispatchEvent(
-              new CustomEvent("chess-os-games-updated", { detail: { username: info.user } })
-            );
-          }
-        } catch {
-          // User can open Account & Sync manually
-        } finally {
-          if (mounted) setAutoSyncMsg(null);
-        }
-      }
-    })();
+    loadLocal(username);
+  }, [loadLocal, username, dataVersion]);
 
-    const onGamesUpdated = () => loadLocal();
+  useEffect(() => {
+    const onGamesUpdated = () => loadLocal(username);
     const onUserChanged = (e: Event) => {
       const detail = (e as CustomEvent<{ username?: string }>).detail;
       loadLocal(detail?.username);
@@ -101,12 +69,10 @@ function ScoutingReportContent() {
     window.addEventListener("chess-os-games-updated", onGamesUpdated);
     window.addEventListener("chess-os-user-changed", onUserChanged);
     return () => {
-      mounted = false;
-      scanAbortRef.current?.abort();
       window.removeEventListener("chess-os-games-updated", onGamesUpdated);
       window.removeEventListener("chess-os-user-changed", onUserChanged);
     };
-  }, [loadLocal, paramUser]);
+  }, [loadLocal, username]);
 
   useEffect(() => {
     setContextState({
@@ -129,57 +95,15 @@ function ScoutingReportContent() {
     [filteredGames, families, openings, nodesMap, blunders]
   );
 
-  const unanalyzedCount = useMemo(
-    () => filteredGames.filter((g) => !g.analyzed).length,
-    [filteredGames]
+  const unanalyzedAllCount = useMemo(
+    () => games.filter((g) => !g.analyzed).length,
+    [games]
   );
 
-  const handleScanBatch = async () => {
-    if (scanProgress) return;
-    const targets = filteredGames.filter((g) => !g.analyzed).slice(0, 20);
-    if (targets.length === 0) return;
-
-    const ctrl = new AbortController();
-    scanAbortRef.current = ctrl;
-    setScanProgress({ done: 0, total: targets.length });
-
-    for (let i = 0; i < targets.length; i++) {
-      if (ctrl.signal.aborted) break;
-      const g = targets[i];
-      setScanProgress({ done: i, total: targets.length });
-      try {
-        const res = await analyzeGameWithStockfish(g, nodesMap, {
-          depth: 10,
-          multiPv: 1,
-          signal: ctrl.signal,
-        });
-        const updated: StoredGame = {
-          ...g,
-          analyzed: true,
-          reviewDepth: res.reviewDepth,
-          whiteAccuracy: res.whiteAccuracy,
-          blackAccuracy: res.blackAccuracy,
-          userAccuracy: res.userAccuracy,
-          estimatedWhiteElo: res.estimatedWhiteElo,
-          estimatedBlackElo: res.estimatedBlackElo,
-          maxUserEvalCp: res.maxUserEvalCp,
-          minUserEvalCp: res.minUserEvalCp,
-          counts: res.counts,
-          reviewMoves: res.plies,
-        };
-        await db.games.put(updated);
-        if (res.extractedBlunders.length > 0) {
-          await db.personalBlunders.bulkPut(res.extractedBlunders);
-        }
-      } catch {
-        if (ctrl.signal.aborted) break;
-      }
-    }
-
-    setScanProgress(null);
-    scanAbortRef.current = null;
-    await loadLocal(username);
-  };
+  const unanalyzed3mCount = useMemo(() => {
+    const cutoffSec = Math.floor(Date.now() / 1000) - 90 * 86400;
+    return games.filter((g) => !g.analyzed && g.endTime >= cutoffSec).length;
+  }, [games]);
 
   const openSyncModal = () => {
     window.dispatchEvent(new CustomEvent("chess-scout-open-sync"));
@@ -195,8 +119,11 @@ function ScoutingReportContent() {
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight">Scouting Report</h1>
           <p className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
-            @{username} · {report.totalGames} games · {report.scannedGamesCount} scanned
-            {autoSyncMsg ? ` · ${autoSyncMsg}` : ""}
+            @{username} · {games.length} games
+            {totalArchivesAvailable > 0
+              ? ` (${syncedMonthsCount}/${totalArchivesAvailable} months)`
+              : ""}{" "}
+            · {report.scannedGamesCount} scanned
           </p>
         </div>
 
@@ -225,42 +152,46 @@ function ScoutingReportContent() {
             ))}
           </div>
 
-          {scanProgress ? (
-            <div
+          {scanState ? (
+            <span
               className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs tabular-nums"
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
               <Cpu className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
               <span>
-                Scanning {scanProgress.done + 1}/{scanProgress.total}
+                Scanning {scanState.done + 1}/{scanState.total}
               </span>
-              <button
-                type="button"
-                onClick={() => scanAbortRef.current?.abort()}
-                className="opacity-70 hover:opacity-100 cursor-pointer"
-                aria-label="Cancel scan"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ) : report.totalGames === 0 ? (
+            </span>
+          ) : games.length === 0 ? (
             <button
               type="button"
               onClick={openSyncModal}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
             >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Sync Chess.com Games</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${syncState ? "animate-spin" : ""}`} />
+              <span>{syncState ? "Loading Games..." : "Load Games"}</span>
             </button>
-          ) : unanalyzedCount > 0 ? (
-            <button
-              type="button"
-              onClick={handleScanBatch}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-            >
-              <Cpu className="w-3.5 h-3.5" />
-              <span>Scan {Math.min(20, unanalyzedCount)} Games</span>
-            </button>
+          ) : unanalyzedAllCount > 0 ? (
+            <>
+              <button
+                type="button"
+                onClick={() => startScan({ scope: "all", kind: "full" })}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span className="tabular-nums">Scan All Games ({unanalyzedAllCount})</span>
+              </button>
+              {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedAllCount && (
+                <button
+                  type="button"
+                  onClick={() => startScan({ scope: "3m", kind: "full" })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer"
+                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                >
+                  <span className="tabular-nums">Last 3 Months ({unanalyzed3mCount})</span>
+                </button>
+              )}
+            </>
           ) : (
             <button
               type="button"
@@ -269,40 +200,43 @@ function ScoutingReportContent() {
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Sync Latest</span>
+              <span>Sync History</span>
             </button>
           )}
         </div>
       </header>
-
-      {scanProgress && (
-        <div className="h-1 rounded-full overflow-hidden" style={{ backgroundColor: "var(--surface)" }}>
-          <div
-            className="h-full bg-emerald-500 transition-all duration-200"
-            style={{
-              width: `${Math.max(5, Math.round((scanProgress.done / Math.max(1, scanProgress.total)) * 100))}%`,
-            }}
-          />
-        </div>
-      )}
 
       {!loading && games.length === 0 ? (
         <section
           className="rounded-xl border p-10 text-center space-y-3"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
         >
-          <h2 className="text-base font-semibold">No games synced yet</h2>
-          <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-            Connect your Chess.com username to generate your personal scouting report, highlight move 1–10 opening drops, and uncover recurring tactical blind spots.
-          </p>
-          <button
-            type="button"
-            onClick={openSyncModal}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Connect Chess.com Account</span>
-          </button>
+          {syncState ? (
+            <>
+              <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-emerald-500/15 mx-auto">
+                <RefreshCw className="w-4 h-4 text-emerald-400 animate-spin" />
+              </div>
+              <h2 className="text-base font-semibold">Loading your Chess.com games...</h2>
+              <p className="text-xs max-w-md mx-auto tabular-nums" style={{ color: "var(--muted)" }}>
+                {syncState.statusText}
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-base font-semibold">No games loaded yet</h2>
+              <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
+                Choose &ldquo;Load Entire History&rdquo; or &ldquo;Load Last 3 Months&rdquo; above (or switch your Chess.com username) to generate your personal scouting report.
+              </p>
+              <button
+                type="button"
+                onClick={openSyncModal}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Connect Chess.com Account</span>
+              </button>
+            </>
+          )}
         </section>
       ) : (
         <>
@@ -332,12 +266,20 @@ function ScoutingReportContent() {
                 Opening Drops (≤ Move 10)
               </div>
               <div className="text-2xl font-semibold tabular-nums">
-                {report.openingScannedCount > 0 ? report.totalOpeningDropsCount : "—"}
+                {report.openingScannedCount > 0
+                  ? report.totalOpeningDropsCount
+                  : scanState || syncState
+                    ? "…"
+                    : "—"}
               </div>
               <div className="text-xs" style={{ color: "var(--muted)" }}>
                 {report.openingScannedCount > 0
                   ? "Positions with -1.5+ eval drop"
-                  : "Scan games to detect -1.5+ drops"}
+                  : scanState
+                    ? `Auto-scanning ${scanState.done + 1}/${scanState.total}…`
+                    : syncState
+                      ? "Loading games before auto-scan…"
+                      : "Waiting for scan"}
               </div>
             </Link>
 
@@ -350,12 +292,20 @@ function ScoutingReportContent() {
                 #1 Tactical Blind Spot
               </div>
               <div className="text-lg font-semibold truncate pt-0.5">
-                {topMotif ? topMotif.motif : "Run scan"}
+                {topMotif
+                  ? topMotif.motif
+                  : scanState
+                    ? "Scanning…"
+                    : syncState
+                      ? "Loading…"
+                      : "No blunders yet"}
               </div>
               <div className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
                 {topMotif
                   ? `${topMotif.count} mistakes · avg -${(topMotif.avgCpLoss / 100).toFixed(1)}`
-                  : "Scan games to classify motifs"}
+                  : scanState
+                    ? `Auto-scanning ${scanState.done + 1}/${scanState.total}…`
+                    : "Updates automatically as games scan"}
               </div>
             </Link>
           </section>
@@ -374,7 +324,7 @@ function ScoutingReportContent() {
 
               {report.strengths.length === 0 ? (
                 <p className="text-xs py-4" style={{ color: "var(--muted)" }}>
-                  Play or sync a few more games to identify reliable strengths across colors and formats.
+                  Load or play a few more games to identify reliable strengths across colors and formats.
                 </p>
               ) : (
                 <div className="divide-y" style={{ borderColor: "var(--border)" }}>
@@ -417,7 +367,7 @@ function ScoutingReportContent() {
 
               {report.weaknesses.length === 0 ? (
                 <p className="text-xs py-4" style={{ color: "var(--muted)" }}>
-                  Scan a batch of games above to uncover your biggest -1.5+ opening leaks and recurring tactical blind spots.
+                  Scan all games or the last 3 months above to uncover your biggest -1.5+ opening leaks and recurring tactical blind spots.
                 </p>
               ) : (
                 <div className="divide-y" style={{ borderColor: "var(--border)" }}>
@@ -469,19 +419,32 @@ function ScoutingReportContent() {
               </div>
 
               {report.topMotifs.length === 0 ? (
-                <div className="py-6 text-center space-y-2.5">
+                <div className="py-6 text-center space-y-3">
                   <p className="text-xs" style={{ color: "var(--muted)" }}>
-                    No scanned blunders yet. Run a fast scan to group your real-game mistakes by tactical motif.
+                    {scanState
+                      ? `Auto-scanning ${scanState.done + 1}/${scanState.total} — motifs will appear live as blunders are found.`
+                      : "No scanned blunders yet. Run a scan to group your real-game mistakes by tactical motif."}
                   </p>
-                  {unanalyzedCount > 0 && !scanProgress && (
-                    <button
-                      type="button"
-                      onClick={handleScanBatch}
-                      className="text-xs px-3 py-1.5 rounded-lg border hover:bg-white/[0.04] cursor-pointer"
-                      style={{ borderColor: "var(--border)" }}
-                    >
-                      Scan {Math.min(20, unanalyzedCount)} Games
-                    </button>
+                  {unanalyzedAllCount > 0 && !scanState && (
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startScan({ scope: "all", kind: "full" })}
+                        className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium cursor-pointer tabular-nums"
+                      >
+                        Scan All Games ({unanalyzedAllCount})
+                      </button>
+                      {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedAllCount && (
+                        <button
+                          type="button"
+                          onClick={() => startScan({ scope: "3m", kind: "full" })}
+                          className="text-xs px-3 py-1.5 rounded-lg border hover:bg-white/[0.04] cursor-pointer tabular-nums"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          Last 3 Months ({unanalyzed3mCount})
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (
@@ -533,9 +496,11 @@ function ScoutingReportContent() {
               {report.topOpeningDrops.length === 0 ? (
                 <div className="py-6 text-center space-y-2.5">
                   <p className="text-xs" style={{ color: "var(--muted)" }}>
-                    {report.openingScannedCount > 0
-                      ? "No -1.5+ evaluation drops found in moves 1–10 across your scanned games."
-                      : "Scan your games to catch recurring -1.5+ eval drops before move 10."}
+                    {scanState
+                      ? `Auto-scanning ${scanState.done + 1}/${scanState.total} — opening drops (-1.5+) appear live here.`
+                      : report.openingScannedCount > 0
+                        ? "No -1.5+ evaluation drops found in moves 1–10 across your scanned games."
+                        : "Waiting for automatic opening scan to detect -1.5+ eval drops before move 10."}
                   </p>
                   <Link
                     href="/openings"

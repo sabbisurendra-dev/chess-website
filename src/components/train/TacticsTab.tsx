@@ -348,7 +348,7 @@ export function TacticsTab() {
           <Crosshair className="w-10 h-10 text-amber-400 mx-auto" />
           <h2 className="text-base font-bold">No Personal Blunders Extracted Yet</h2>
           <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-            Review any game inside <strong>Games &amp; Review</strong> (or run Fast-Scan) and your mistakes automatically turn into puzzles here!
+            Review any game inside <strong>Games &amp; Review</strong> (or let the automatic All Games scan run) and your mistakes automatically turn into puzzles here!
           </p>
           <Link
             href="/games"
