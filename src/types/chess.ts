@@ -84,6 +84,8 @@ export interface StoredGame {
   movesSan: string[];
   clocksSec: number[]; // remaining seconds at each ply if [%clk] present
   analyzed?: boolean;
+  openingScanned?: boolean;
+  openingReviewMoves?: AnalyzedPly[];
   reviewDepth?: number;
   whiteAccuracy?: number;
   blackAccuracy?: number;

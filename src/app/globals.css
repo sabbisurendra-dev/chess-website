@@ -3,27 +3,36 @@
 @import "chessground/assets/chessground.brown.css";
 @import "chessground/assets/chessground.cburnett.css";
 
+@theme {
+  --color-emerald-200: #d1e6b8;
+  --color-emerald-300: #b5d88b;
+  --color-emerald-400: #95c660;
+  --color-emerald-500: #81b64c;
+  --color-emerald-600: #6b9b3b;
+  --color-emerald-700: #557e2d;
+}
+
 :root {
   color-scheme: dark light;
 
-  --bg-light: #f6f7f9;
-  --bg-dark: #0b0f17;
+  --bg-light: #f4f3ef;
+  --bg-dark: #262421;
   --surface-light: #ffffff;
-  --surface-dark: #111827;
-  --surface-2-light: #eef1f6;
-  --surface-2-dark: #192234;
-  --border-light: #d7dee8;
-  --border-dark: #263248;
-  --text-light: #111827;
-  --text-dark: #f1f5f9;
-  --muted-light: #4b5563;
-  --muted-dark: #94a3b8;
-  --accent-light: #059669;
-  --accent-dark: #34d399;
-  --scrollbar-track-light: #e5e7eb;
-  --scrollbar-track-dark: #111827;
-  --scrollbar-thumb-light: #6b7280;
-  --scrollbar-thumb-dark: #475569;
+  --surface-dark: #302e2b;
+  --surface-2-light: #ebe9e3;
+  --surface-2-dark: #211f1c;
+  --border-light: #dbd7ce;
+  --border-dark: #3d3a36;
+  --text-light: #262421;
+  --text-dark: #f2f1ed;
+  --muted-light: #6a665f;
+  --muted-dark: #a6a09a;
+  --accent-light: #5f8d32;
+  --accent-dark: #81b64c;
+  --scrollbar-track-light: #ebe9e3;
+  --scrollbar-track-dark: #211f1c;
+  --scrollbar-thumb-light: #9b968c;
+  --scrollbar-thumb-dark: #4f4b45;
 
   --bg: var(--bg-dark);
   --surface: var(--surface-dark);

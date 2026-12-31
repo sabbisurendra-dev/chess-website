@@ -44,12 +44,20 @@ export function ChessAiDrawer() {
         "In how many games was I +5 and still lost?",
       ];
     }
-    if (contextState.pageName === "Opening Prep") {
+    if (contextState.pageName === "Opening Lab" || contextState.pageName === "Opening Prep") {
       return [
         "What is my most frequently used opening?",
         "What are my worst opening leaks?",
         "How do I play the Vienna Gambit?",
         "What is my White vs Black score?",
+      ];
+    }
+    if (contextState.pageName === "Mistake Patterns") {
+      return [
+        "What are my worst opening leaks?",
+        "In how many games was I +5 and still lost?",
+        "What is my White vs Black score?",
+        "What is my most frequently used opening?",
       ];
     }
     if (contextState.pageName === "Practice & Learn") {
@@ -61,9 +69,9 @@ export function ChessAiDrawer() {
       ];
     }
     return [
+      "What are my worst opening leaks?",
       "What is my most frequently used opening?",
       "In how many games was I +5 and still lost?",
-      "What are my worst opening leaks?",
       "What is my White vs Black score?",
     ];
   }, [contextState.activeGame, contextState.pageName]);
@@ -78,16 +86,21 @@ export function ChessAiDrawer() {
 
   return (
     <>
-      {/* Floating Ask Chess AI Button */}
+      {/* Subtle Ask AI Button (mobile only; desktop uses sidebar trigger or Cmd+K) */}
       {!open && (
         <button
           type="button"
           onClick={() => setOpen(true)}
-          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shadow-xl border border-emerald-400/40 cursor-pointer transition-transform hover:scale-[1.02] no-print"
+          className="lg:hidden fixed bottom-4 right-4 z-40 inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium shadow-lg border cursor-pointer no-print"
+          style={{
+            backgroundColor: "var(--surface)",
+            borderColor: "var(--border)",
+            color: "var(--text)",
+          }}
           aria-label="Ask Chess AI"
         >
-          <Sparkles className="w-4 h-4" />
-          <span>Ask Chess AI</span>
+          <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+          <span>Ask AI</span>
         </button>
       )}
 

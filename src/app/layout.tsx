@@ -16,9 +16,9 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Chess OS — Knowledge · Prep · Coach",
+  title: "Chess Scout — Personal Analytics & Opening Prep",
   description:
-    "Free Chess.com game review powered by Stockfish 19 in your browser, frequency-sorted opening prep, rating-adaptive tactics, endgames, and local Chess AI.",
+    "Calm macro analytics companion for chess players: strengths and weaknesses across all games, tactical mistake patterns, and move 1–10 opening prep.",
 };
 
 export default function RootLayout({
@@ -30,7 +30,7 @@ export default function RootLayout({
     <html
       lang="en"
       data-theme="dark"
-      data-board="brown"
+      data-board="green"
       suppressHydrationWarning
       className={`${inter.variable} ${mono.variable}`}
     >

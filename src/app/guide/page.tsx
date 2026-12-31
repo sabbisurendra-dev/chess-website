@@ -42,11 +42,11 @@ export default function GuidePage() {
       {/* Header */}
       <div className="space-y-2">
         <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-          <HelpCircle className="w-3.5 h-3.5" /> Chess OS Guide
+          <HelpCircle className="w-3.5 h-3.5" /> Chess Scout Guide
         </div>
-        <h1 className="text-2xl font-bold tracking-tight">How to Use Chess OS</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">How to Use Chess Scout</h1>
         <p className="text-sm leading-relaxed" style={{ color: "var(--muted)" }}>
-          Unlimited Chess.com game review, opening leak detection, practice drills, and an always-on Chess AI — 100% free in your browser with no Chess.com subscription or API keys.
+          A calm macro analytics companion to Chess.com Diamond — focus on strengths vs. weaknesses across all games, move 1–10 opening leaks (-1.5+ eval drops), and recurring tactical motifs. Games Archive, Drills, Tactics, Endgames, Courses, and Study Notes remain accessible anytime under Games and More.
         </p>
       </div>
 
@@ -55,18 +55,18 @@ export default function GuidePage() {
         {[
           {
             step: "1",
-            title: "Connect Any Chess.com ID",
-            desc: "Enter your username (or share ?user=username with a friend) on the Dashboard and click Sync Latest.",
+            title: "Scouting Report",
+            desc: "Connect your Chess.com ID via the bottom-left account button, scan a batch of games, and review Strengths vs. Weaknesses at a glance.",
           },
           {
             step: "2",
-            title: "Review Your Last Game Free",
-            desc: "Click Review Last Game to run Stockfish 19 locally — get accuracy %, move badges, Retry Blunder & Explain Deeper.",
+            title: "Opening Lab (Moves 1–10)",
+            desc: "Overlay your planned White & Black lines with real-game performance and fix every -1.5+ evaluation drop before move 10.",
           },
           {
             step: "3",
-            title: "Fix Leaks & Ask Chess AI",
-            desc: "Train your weakest openings, spot +5 thrown wins, and ask the floating Chess AI button anything anytime.",
+            title: "Mistake Patterns",
+            desc: "Drill your own recurring tactical motifs (Hanging Pieces, Forks, Pins, Back-Rank) and check secondary behavioral habits like thrown wins and tilt.",
           },
         ].map((item) => (
           <div

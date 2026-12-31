@@ -13,7 +13,7 @@ import {
   estimateGameElo,
   mateToCp,
 } from "./classifier";
-import { generateCoachExplanation, inferTacticalMotif } from "./coach";
+import { classifyBlunderMotif, generateCoachExplanation } from "./coach";
 import { isStandardBookPosition } from "./ecoBook";
 import { detectPhase, getMaterialBalance, getTurnFromFen, normalizeFen } from "./fen";
 import { uciToMoveObj } from "./pgn";
@@ -668,10 +668,14 @@ export async function analyzeGameWithStockfish(
         playedMoveSan: step.moveSan,
         pvSan,
         cpLoss,
-        motif: inferTacticalMotif({
+        motif: classifyBlunderMotif({
           fenBefore: step.fenBefore,
+          fenAfter: step.fenAfter,
+          moveUci: step.moveUci,
           bestMoveUci,
           pvSan,
+          refutationPvSan,
+          moverColor: step.moverColor,
           phase,
         }),
         openingName: game.ecoName,
@@ -702,4 +706,220 @@ export async function analyzeGameWithStockfish(
     counts,
     extractedBlunders,
   };
+}
+
+/**
+ * Fast opening scanner: evaluates ONLY the first maxPlies (default 20 plies = Moves 1–10)
+ * at lightweight depth so users can rapidly uncover -1.5+ opening eval drops across dozens of games.
+ */
+export async function scanOpeningMovesWithStockfish(
+  game: StoredGame,
+  repertoireNodes: Map<string, RepertoireNode>,
+  options?: {
+    maxPlies?: number;
+    depth?: number;
+    concurrency?: number;
+    signal?: AbortSignal;
+  }
+): Promise<{
+  openingReviewMoves: AnalyzedPly[];
+  extractedOpeningBlunders: PersonalBlunderPuzzle[];
+}> {
+  const maxPlies = Math.min(game.movesSan.length, options?.maxPlies ?? 20);
+  const depth = options?.depth ?? 10;
+  const chess = new Chess();
+
+  const stepPositions: {
+    ply: number;
+    moveSan: string;
+    moveUci: string;
+    fenBefore: string;
+    fenAfter: string;
+    moverColor: PlayerColor;
+    isSacrifice: boolean;
+    leavesPieceEnPrise: boolean;
+    isForced: boolean;
+    clockRemainingSec?: number;
+  }[] = [];
+
+  for (let i = 0; i < maxPlies; i++) {
+    const fenBefore = chess.fen();
+    const legalCount = chess.moves().length;
+    const matBefore = getMaterialBalance(fenBefore);
+    const mv = chess.move(game.movesSan[i]);
+    if (!mv) break;
+    const fenAfter = chess.fen();
+    const matAfter = getMaterialBalance(fenAfter);
+    const moverColor: PlayerColor = mv.color === "w" ? "white" : "black";
+    const matDelta =
+      moverColor === "white" ? matAfter.diff - matBefore.diff : matBefore.diff - matAfter.diff;
+
+    stepPositions.push({
+      ply: i + 1,
+      moveSan: mv.san,
+      moveUci: `${mv.from}${mv.to}${mv.promotion || ""}`,
+      fenBefore,
+      fenAfter,
+      moverColor,
+      isSacrifice: matDelta <= -2,
+      leavesPieceEnPrise: checkLeavesPieceEnPrise(fenAfter, moverColor),
+      isForced: legalCount <= 1,
+      clockRemainingSec: game.clocksSec[i],
+    });
+  }
+
+  if (stepPositions.length === 0) {
+    return { openingReviewMoves: [], extractedOpeningBlunders: [] };
+  }
+
+  const evalTasks: { fen: string; multiPv: number }[] = [];
+  for (let i = 0; i <= stepPositions.length; i++) {
+    if (i < stepPositions.length) {
+      evalTasks.push({ fen: stepPositions[i].fenBefore, multiPv: 1 });
+    } else {
+      evalTasks.push({ fen: stepPositions[stepPositions.length - 1].fenAfter, multiPv: 1 });
+    }
+  }
+
+  const evals = await evaluatePositionsInPool(evalTasks, {
+    depth,
+    concurrency: options?.concurrency ?? 3,
+    signal: options?.signal,
+  });
+
+  const openingReviewMoves: AnalyzedPly[] = [];
+  const extractedOpeningBlunders: PersonalBlunderPuzzle[] = [];
+
+  for (let i = 0; i < stepPositions.length; i++) {
+    const step = stepPositions[i];
+    const beforeEval = evals[i];
+    const afterEval = evals[i + 1];
+
+    const evalBeforeCp = beforeEval?.lines[0]?.cpWhite ?? 0;
+    const mateBefore = beforeEval?.lines[0]?.mateWhite ?? null;
+    const evalAfterCp = afterEval?.lines[0]?.cpWhite ?? evalBeforeCp;
+    const mateAfter = afterEval?.lines[0]?.mateWhite ?? null;
+
+    const normBefore = normalizeFen(step.fenBefore);
+    const normAfter = normalizeFen(step.fenAfter);
+    const bookCheck = isStandardBookPosition(
+      normBefore,
+      normAfter,
+      step.moveUci,
+      step.moveSan,
+      step.ply,
+      repertoireNodes
+    );
+
+    const bestMoveUci = beforeEval?.bestMoveUci || step.moveUci;
+    const bestMoveSan = beforeEval?.bestMoveSan || step.moveSan;
+    const pvSan = beforeEval?.lines[0]?.pvSan || [];
+    const bestPvUci = beforeEval?.lines[0]?.pvUci || [];
+    const refutationPvSan = afterEval?.lines[0]?.pvSan || [];
+    const refutationPvUci = afterEval?.lines[0]?.pvUci || [];
+
+    const { cpLoss, winBefore, winAfter, classification } = classifyMove({
+      moverColor: step.moverColor,
+      evalBeforeCp,
+      evalAfterCp,
+      mateBefore,
+      mateAfter,
+      playedUci: step.moveUci,
+      bestUci: bestMoveUci,
+      secondBestEvalCp: null,
+      isSacrifice: step.isSacrifice,
+      leavesPieceEnPrise: step.leavesPieceEnPrise,
+      isForced: step.isForced,
+      ply: step.ply,
+      inBook: bookCheck.inBook,
+    });
+
+    const phase = detectPhase(step.fenBefore, step.ply);
+    const repNode = repertoireNodes.get(normBefore);
+    const repEdge = repNode?.edges.find((e) => e.uci === step.moveUci || e.san === step.moveSan);
+
+    const coach = generateCoachExplanation({
+      fenBefore: step.fenBefore,
+      fenAfter: step.fenAfter,
+      moveSan: step.moveSan,
+      moveUci: step.moveUci,
+      bestMoveSan,
+      bestMoveUci,
+      pvSan,
+      refutationPvSan,
+      classification,
+      cpLoss,
+      winBefore,
+      winAfter,
+      moverColor: step.moverColor,
+      phase,
+      repertoireNote: repEdge?.note || repNode?.notes,
+      repertoireDeviation: repNode && !repEdge ? (step.moverColor === game.userColor ? "user" : "opponent") : null,
+    });
+
+    openingReviewMoves.push({
+      ply: step.ply,
+      moveSan: step.moveSan,
+      moveUci: step.moveUci,
+      fenBefore: step.fenBefore,
+      fenAfter: step.fenAfter,
+      evalBeforeCp,
+      evalAfterCp,
+      mateBefore,
+      mateAfter,
+      bestMoveUci,
+      bestMoveSan,
+      pvSan,
+      bestPvUci,
+      refutationPvSan,
+      refutationPvUci,
+      winProbBefore: Math.round(winBefore),
+      winProbAfter: Math.round(winAfter),
+      cpLoss,
+      classification,
+      coachExplanation: coach.coachExplanation,
+      shortSummary: coach.shortSummary,
+      deeperExplanation: coach.deeperExplanation,
+      isForced: step.isForced,
+      clockRemainingSec: step.clockRemainingSec,
+      phase,
+    });
+
+    if (
+      step.moverColor === game.userColor &&
+      bestMoveUci &&
+      bestMoveUci !== step.moveUci &&
+      cpLoss >= 150
+    ) {
+      extractedOpeningBlunders.push({
+        id: `${game.id}-ply-${step.ply}`,
+        gameId: game.id,
+        gameUrl: game.url,
+        playedAt: game.endTime,
+        userColor: game.userColor,
+        fen: step.fenBefore,
+        bestMoveUci,
+        bestMoveSan,
+        playedMoveSan: step.moveSan,
+        pvSan,
+        cpLoss,
+        motif: classifyBlunderMotif({
+          fenBefore: step.fenBefore,
+          fenAfter: step.fenAfter,
+          moveUci: step.moveUci,
+          bestMoveUci,
+          pvSan,
+          refutationPvSan,
+          moverColor: step.moverColor,
+          phase,
+        }),
+        openingName: game.ecoName,
+        coachExplanation: coach.shortSummary,
+        solvedCount: 0,
+        failedCount: 0,
+      });
+    }
+  }
+
+  return { openingReviewMoves, extractedOpeningBlunders };
 }

@@ -289,7 +289,7 @@ export async function runLocalChessAi(
     if (games.length === 0) {
       return {
         text: `No synced games found yet for ${username}. Sync your games on the Dashboard first!`,
-        actions: [{ label: "Go to Dashboard", href: "/" }],
+        actions: [{ label: "Go to Scouting Report", href: "/" }],
       };
     }
 
@@ -309,7 +309,7 @@ export async function runLocalChessAi(
             label: `Review ${l.ecoName.slice(0, 18)}`,
             href: `/games?game=${encodeURIComponent(l.recentGameId)}`,
           })),
-          { label: "Open Opening Prep", href: "/openings" },
+          { label: "Open Opening Lab", href: "/openings" },
         ],
       };
     }
@@ -321,7 +321,7 @@ export async function runLocalChessAi(
           `As White: ${diag.winsByColor.white.winRate}% (${diag.winsByColor.white.wins}W-${diag.winsByColor.white.draws}D-${diag.winsByColor.white.losses}L across ${diag.winsByColor.white.games} games)`,
           `As Black: ${diag.winsByColor.black.winRate}% (${diag.winsByColor.black.wins}W-${diag.winsByColor.black.draws}D-${diag.winsByColor.black.losses}L across ${diag.winsByColor.black.games} games)`,
         ],
-        actions: [{ label: "View Opening Prep", href: "/openings" }],
+        actions: [{ label: "View Opening Lab", href: "/openings" }],
       };
     }
 
@@ -333,7 +333,7 @@ export async function runLocalChessAi(
           `${idx + 1}. ${o.ecoName} (${o.userColor}) — ${o.games} games · ${o.winRate}% score (${o.wins}W-${o.draws}D-${o.losses}L)`
       ),
       actions: [
-        { label: "Open Frequency-Sorted Prep", href: "/openings" },
+        { label: "Open Opening Lab", href: "/openings" },
         ...(topPlayed[0]
           ? [{ label: `Review Latest ${topPlayed[0].ecoName.slice(0, 16)}`, href: `/games?game=${encodeURIComponent(topPlayed[0].recentGameId)}` }]
           : []),
@@ -352,11 +352,11 @@ export async function runLocalChessAi(
         `Quick losses (≤20 moves): ${diag.quickLossesUnder20Moves}`,
         diag.avgAccuracy != null
           ? `Average analyzed accuracy: ${diag.avgAccuracy}% across ${diag.analyzedGames} games`
-          : "No games analyzed with Stockfish yet — run a review to track accuracy.",
+          : "No games analyzed with Stockfish yet — run a scan from Scouting Report or Mistake Patterns.",
       ],
       actions: [
-        { label: "Review Games", href: "/games" },
-        { label: "Train Daily Drills", href: "/practice?tab=drills" },
+        { label: "Open Mistake Patterns", href: "/mistakes" },
+        { label: "Behavioral Habits", href: "/mistakes?view=habits" },
       ],
     };
   }

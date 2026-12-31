@@ -1,25 +1,25 @@
 "use client";
 
-import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Chess } from "chess.js";
 import {
   ArrowRight,
   BookmarkPlus,
+  ChevronDown,
   ChevronLeft,
   Compass,
   Cpu,
   Download,
   FlipVertical2,
-  GitBranch,
   Globe,
-  HelpCircle,
+  MoreHorizontal,
   Plus,
   RotateCcw,
   Save,
-  Sparkles,
   Upload,
+  X,
 } from "lucide-react";
 import type {
   BoardArrow,
@@ -33,9 +33,14 @@ import type {
 import { db, ensureSeeded, saveNodeCustomAnnotations, saveQuickPrepLine } from "@/lib/storage/db";
 import { normalizeFen, START_FEN } from "@/lib/chess/fen";
 import { exportRepertoireToPgn } from "@/lib/chess/openingGraph";
-import { computeOpeningFrequencies } from "@/lib/chess/patternMiner";
+import {
+  buildPersonalTreeAtFen,
+  computeOpeningFrequencies,
+  detectOpeningEvalDrops,
+  type OpeningEvalDropLeak,
+} from "@/lib/chess/patternMiner";
 import { parseGamePgn } from "@/lib/chess/pgn";
-import { stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
+import { scanOpeningMovesWithStockfish, stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
 import { formatEvalLabel } from "@/lib/chess/classifier";
 import { downloadTextFile } from "@/lib/export/exporters";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
@@ -51,40 +56,60 @@ interface ExplorerMove {
   black: number;
 }
 
-function OpeningsContent() {
+function OpeningLabContent() {
   const searchParams = useSearchParams();
+  const initialColorParam = searchParams.get("color");
   const initialFamily = searchParams.get("family") || "";
   const initialFen = searchParams.get("fen") || "";
-  const { setContextState, askAi } = useChessAi();
+  const initialMovesParam = searchParams.get("moves") || "";
+  const { setContextState } = useChessAi();
 
   const [username, setUsername] = useState("ssaabbbbii");
   const [games, setGames] = useState<StoredGame[]>([]);
   const [families, setFamilies] = useState<PatternFamily[]>([]);
   const [openings, setOpenings] = useState<OpeningSummary[]>([]);
   const [nodesMap, setNodesMap] = useState<Map<string, RepertoireNode>>(new Map());
-  const [selectedFamilyId, setSelectedFamilyId] = useState<string>("");
-  const [rightTab, setRightTab] = useState<"lines" | "master" | "plans">("lines");
 
-  const [moveHistorySan, setMoveHistorySan] = useState<string[]>([]);
-  const [customStartFen, setCustomStartFen] = useState<string | null>(null);
-  const [orientation, setOrientation] = useState<PlayerColor>("white");
+  const [activeColor, setActiveColor] = useState<PlayerColor>(
+    initialColorParam === "black" ? "black" : "white"
+  );
+  const [selectedFamilyId, setSelectedFamilyId] = useState<string>("");
+  const [rightTab, setRightTab] = useState<"leaks" | "lines" | "plans">("leaks");
+  const [leakFilter, setLeakFilter] = useState<"all" | "deviation" | "unprepped">("all");
+  const [activeLeak, setActiveLeak] = useState<OpeningEvalDropLeak | null>(null);
+
+  const [moveHistorySan, setMoveHistorySan] = useState<string[]>(() =>
+    initialMovesParam ? initialMovesParam.split(",").filter(Boolean) : []
+  );
+  const [customStartFen, setCustomStartFen] = useState<string | null>(() =>
+    !initialMovesParam && initialFen ? initialFen : null
+  );
+  const [orientation, setOrientation] = useState<PlayerColor>(
+    initialColorParam === "black" ? "black" : "white"
+  );
 
   const [noteDraft, setNoteDraft] = useState("");
   const [arrowsDraft, setArrowsDraft] = useState<BoardArrow[]>([]);
   const [circlesDraft, setCirclesDraft] = useState<BoardCircle[]>([]);
   const [toast, setToast] = useState("");
 
-  // Explorer & Engine
-  const [explorerMoves, setExplorerMoves] = useState<ExplorerMove[]>([]);
-  const [explorerLoading, setExplorerLoading] = useState(false);
-  const [explorerSource, setExplorerSource] = useState<"masters" | "lichess">("masters");
-  const [explorerNote, setExplorerNote] = useState("");
-  const [lichessToken, setLichessToken] = useState("");
+  // Scan state (Moves 1–10)
+  const [scanProgress, setScanProgress] = useState<{ done: number; total: number } | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+
+  // Actions menu & optional master stats / engine
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const actionsRef = useRef<HTMLDivElement>(null);
   const [showEngine, setShowEngine] = useState(false);
   const [engineEval, setEngineEval] = useState<PositionEvalResult | null>(null);
+  const [masterOpen, setMasterOpen] = useState(false);
+  const [explorerMoves, setExplorerMoves] = useState<ExplorerMove[]>([]);
+  const [explorerLoading, setExplorerLoading] = useState(false);
 
   // Modals
   const [quickSaveOpen, setQuickSaveOpen] = useState(false);
+  const [quickSaveMoves, setQuickSaveMoves] = useState<string[]>([]);
+  const [quickSaveNote, setQuickSaveNote] = useState("");
   const [importPgnOpen, setImportPgnOpen] = useState(false);
   const [importPgnText, setImportPgnText] = useState("");
   const [importOpeningName, setImportOpeningName] = useState("");
@@ -93,6 +118,8 @@ function OpeningsContent() {
   const [newFamColor, setNewFamColor] = useState<PlayerColor>("white");
   const [newFamSubtitle, setNewFamSubtitle] = useState("");
   const [newFamDna, setNewFamDna] = useState("");
+
+  const initializedTabRef = useRef(false);
 
   const loadGraph = useCallback(
     async (explicitUser?: string) => {
@@ -118,22 +145,16 @@ function OpeningsContent() {
       setOpenings(ops);
       setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
 
-      setSelectedFamilyId((prev) => {
-        if (prev && sortedFams.some((f) => f.id === prev)) return prev;
-        if (initialFamily && sortedFams.some((f) => f.id === initialFamily)) {
-          const fam = sortedFams.find((f) => f.id === initialFamily);
-          if (fam) setOrientation(fam.color);
-          return initialFamily;
+      if (initialFamily) {
+        const fam = sortedFams.find((f) => f.id === initialFamily);
+        if (fam) {
+          setActiveColor(fam.color);
+          setOrientation(fam.color);
+          setSelectedFamilyId(fam.id);
         }
-        if (sortedFams[0]) setOrientation(sortedFams[0].color);
-        return sortedFams[0]?.id || "";
-      });
-
-      if (initialFen) {
-        setCustomStartFen(initialFen);
       }
     },
-    [initialFamily, initialFen]
+    [initialFamily]
   );
 
   useEffect(() => {
@@ -142,29 +163,118 @@ function OpeningsContent() {
       const detail = (e as CustomEvent<{ username?: string }>).detail;
       if (detail?.username) loadGraph(detail.username);
     };
+    const onGamesUpdated = () => loadGraph();
     window.addEventListener("chess-os-user-changed", onUserChanged);
-    return () => window.removeEventListener("chess-os-user-changed", onUserChanged);
+    window.addEventListener("chess-os-games-updated", onGamesUpdated);
+    return () => {
+      scanAbortRef.current?.abort();
+      window.removeEventListener("chess-os-user-changed", onUserChanged);
+      window.removeEventListener("chess-os-games-updated", onGamesUpdated);
+    };
   }, [loadGraph]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (actionsRef.current && !actionsRef.current.contains(e.target as Node)) {
+        setActionsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, []);
 
   const frequencies = useMemo(
     () => computeOpeningFrequencies(games, families, openings),
     [games, families, openings]
   );
 
+  const colorFamilies = useMemo(
+    () => families.filter((f) => f.color === activeColor),
+    [families, activeColor]
+  );
+
+  useEffect(() => {
+    if (colorFamilies.length === 0) return;
+    if (!colorFamilies.some((f) => f.id === selectedFamilyId)) {
+      setSelectedFamilyId(colorFamilies[0].id);
+    }
+  }, [colorFamilies, selectedFamilyId]);
+
   const activeFamily = useMemo(
-    () => families.find((f) => f.id === selectedFamilyId) || families[0],
-    [families, selectedFamilyId]
+    () => colorFamilies.find((f) => f.id === selectedFamilyId) || colorFamilies[0] || null,
+    [colorFamilies, selectedFamilyId]
   );
 
   const familyOpenings = useMemo(() => {
+    if (!activeFamily) return [];
     return openings
-      .filter((o) => o.familyId === activeFamily?.id)
+      .filter((o) => o.familyId === activeFamily.id)
       .sort(
         (a, b) => (frequencies.byOpeningId[b.id]?.games || 0) - (frequencies.byOpeningId[a.id]?.games || 0)
       );
   }, [openings, activeFamily, frequencies]);
 
-  // Current FEN computed from start + moveHistorySan
+  const allOpeningDrops = useMemo(
+    () =>
+      detectOpeningEvalDrops(games, nodesMap, {
+        maxMove: 10,
+        minDropCp: 150,
+        families,
+        openings,
+      }),
+    [games, nodesMap, families, openings]
+  );
+
+  const colorDrops = useMemo(
+    () => allOpeningDrops.filter((d) => d.userColor === activeColor),
+    [allOpeningDrops, activeColor]
+  );
+
+  const filteredDrops = useMemo(() => {
+    return colorDrops.filter((d) => {
+      if (leakFilter === "deviation") return d.isRepertoireDeviation;
+      if (leakFilter === "unprepped") return !d.isRepertoireDeviation;
+      return true;
+    });
+  }, [colorDrops, leakFilter]);
+
+  const unscannedOpeningGames = useMemo(
+    () => games.filter((g) => !g.analyzed && !g.openingScanned && !(g.openingReviewMoves?.length)),
+    [games]
+  );
+
+  const openingScannedCount = useMemo(
+    () => games.filter((g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0).length,
+    [games]
+  );
+
+  // If navigated with a target leak FEN from Scouting Report, load it and draw arrows once data loads
+  useEffect(() => {
+    if (!initialFen || allOpeningDrops.length === 0 || activeLeak) return;
+    const match = allOpeningDrops.find(
+      (d) => normalizeFen(d.fenBefore) === normalizeFen(initialFen) && d.userColor === activeColor
+    );
+    if (match) {
+      setActiveLeak(match);
+      setRightTab("leaks");
+      if (match.movesBeforeSan.length > 0) {
+        setCustomStartFen(null);
+        setMoveHistorySan(match.movesBeforeSan);
+      }
+      setOrientation(match.userColor);
+    }
+  }, [initialFen, allOpeningDrops, activeColor, activeLeak]);
+
+  // Default to Leaks tab when leaks exist, otherwise My Lines & Real Games
+  useEffect(() => {
+    if (initializedTabRef.current || games.length === 0) return;
+    if (openingScannedCount > 0 || initialFen) {
+      setRightTab(colorDrops.length > 0 || initialFen ? "leaks" : "lines");
+      initializedTabRef.current = true;
+    }
+  }, [games.length, openingScannedCount, colorDrops.length, initialFen]);
+
+  // Board snapshot
   const boardSnapshot = useMemo(() => {
     const chess = new Chess(customStartFen || START_FEN);
     let lastMove: [string, string] | undefined;
@@ -177,17 +287,6 @@ function OpeningsContent() {
     return { fen, normFen: normalizeFen(fen), lastMove };
   }, [customStartFen, moveHistorySan]);
 
-  useEffect(() => {
-    setContextState({
-      pageName: "Opening Prep",
-      username,
-      currentFen: boardSnapshot.fen,
-      currentPly: moveHistorySan.length,
-      activeGame: null,
-      activeAnalyzedPly: undefined,
-    });
-  }, [username, boardSnapshot.fen, moveHistorySan.length, setContextState]);
-
   const activeNode = nodesMap.get(boardSnapshot.normFen);
 
   useEffect(() => {
@@ -196,32 +295,134 @@ function OpeningsContent() {
     setCirclesDraft(activeNode?.circles || []);
   }, [boardSnapshot.normFen, activeNode]);
 
-  // Query Lichess Opening Explorer when Master Stats tab is active (or preload cleanly)
   useEffect(() => {
-    if (rightTab !== "master") return;
+    setContextState({
+      pageName: "Opening Lab",
+      username,
+      currentFen: boardSnapshot.fen,
+      currentPly: moveHistorySan.length,
+      activeGame: null,
+      activeAnalyzedPly: undefined,
+    });
+  }, [username, boardSnapshot.fen, moveHistorySan.length, setContextState]);
+
+  // Unified My Lines + Real Games rows at current board FEN
+  const unifiedMoves = useMemo(() => {
+    const tree = buildPersonalTreeAtFen(games, boardSnapshot.fen, activeColor, 20);
+    const prepEdges = activeNode
+      ? activeNode.edges.filter((e) => {
+          const op = openings.find((o) => o.id === e.openingId);
+          return op ? op.color === activeColor : true;
+        })
+      : [];
+
+    const leaksAtFen = colorDrops.filter((d) => d.normFenBefore === boardSnapshot.normFen);
+    const leakBySan = new Map(leaksAtFen.map((d) => [d.playedMoveSan, d]));
+
+    const map = new Map<
+      string,
+      {
+        san: string;
+        uci: string;
+        inPrep: boolean;
+        openingName?: string;
+        note?: string;
+        games: number;
+        wins: number;
+        draws: number;
+        losses: number;
+        winRate: number;
+        leak?: OpeningEvalDropLeak;
+      }
+    >();
+
+    for (const edge of prepEdges) {
+      const existing = map.get(edge.san);
+      if (!existing) {
+        map.set(edge.san, {
+          san: edge.san,
+          uci: edge.uci,
+          inPrep: true,
+          openingName: edge.openingName,
+          note: edge.note,
+          games: 0,
+          wins: 0,
+          draws: 0,
+          losses: 0,
+          winRate: 0,
+          leak: leakBySan.get(edge.san),
+        });
+      } else {
+        existing.inPrep = true;
+        existing.openingName = existing.openingName || edge.openingName;
+        existing.note = existing.note || edge.note;
+      }
+    }
+
+    for (const mv of tree.moves) {
+      const existing = map.get(mv.san);
+      if (existing) {
+        existing.games = mv.games;
+        existing.wins = mv.wins;
+        existing.draws = mv.draws;
+        existing.losses = mv.losses;
+        existing.winRate = mv.winRate;
+        existing.leak = existing.leak || leakBySan.get(mv.san);
+      } else {
+        map.set(mv.san, {
+          san: mv.san,
+          uci: mv.uci,
+          inPrep: false,
+          games: mv.games,
+          wins: mv.wins,
+          draws: mv.draws,
+          losses: mv.losses,
+          winRate: mv.winRate,
+          leak: leakBySan.get(mv.san),
+        });
+      }
+    }
+
+    return {
+      totalReached: tree.totalReached,
+      rows: [...map.values()].sort(
+        (a, b) => Number(b.inPrep) - Number(a.inPrep) || b.games - a.games
+      ),
+    };
+  }, [games, boardSnapshot.fen, boardSnapshot.normFen, activeColor, activeNode, openings, colorDrops]);
+
+  // Display arrows: if inspecting an active leak on its exact FEN, show red played move & green best/prep move
+  const displayArrows = useMemo<BoardArrow[]>(() => {
+    if (activeLeak && activeLeak.normFenBefore === boardSnapshot.normFen) {
+      const arr: BoardArrow[] = [];
+      if (activeLeak.playedMoveUci.length >= 4) {
+        arr.push({
+          orig: activeLeak.playedMoveUci.slice(0, 2),
+          dest: activeLeak.playedMoveUci.slice(2, 4),
+          brush: "red",
+        });
+      }
+      if (activeLeak.bestMoveUci.length >= 4) {
+        arr.push({
+          orig: activeLeak.bestMoveUci.slice(0, 2),
+          dest: activeLeak.bestMoveUci.slice(2, 4),
+          brush: "green",
+        });
+      }
+      return arr;
+    }
+    return arrowsDraft;
+  }, [activeLeak, boardSnapshot.normFen, arrowsDraft]);
+
+  // Optional Master Explorer fetch
+  useEffect(() => {
+    if (!masterOpen || rightTab !== "plans") return;
     let cancelled = false;
     setExplorerLoading(true);
-    setExplorerNote("");
-    const headers: Record<string, string> = {};
-    if (lichessToken.trim()) headers["x-lichess-token"] = lichessToken.trim();
-
-    fetch(
-      `/api/lichess/explorer?fen=${encodeURIComponent(boardSnapshot.fen)}&source=${explorerSource}`,
-      { headers }
-    )
+    fetch(`/api/lichess/explorer?fen=${encodeURIComponent(boardSnapshot.fen)}&source=masters`)
       .then((r) => r.json())
       .then((d) => {
-        if (cancelled) return;
-        if (Array.isArray(d.moves)) {
-          setExplorerMoves(d.moves.slice(0, 7));
-        } else {
-          setExplorerMoves([]);
-        }
-        if (d.authRequiredForClub) {
-          setExplorerNote("Club Lichess Explorer requires a personal Lichess token; showing Masters DB automatically.");
-        } else if (d.error) {
-          setExplorerNote(d.error);
-        }
+        if (!cancelled) setExplorerMoves(Array.isArray(d.moves) ? d.moves.slice(0, 6) : []);
       })
       .catch(() => {
         if (!cancelled) setExplorerMoves([]);
@@ -229,12 +430,12 @@ function OpeningsContent() {
       .finally(() => {
         if (!cancelled) setExplorerLoading(false);
       });
-
     return () => {
       cancelled = true;
     };
-  }, [rightTab, boardSnapshot.fen, explorerSource, lichessToken]);
+  }, [masterOpen, rightTab, boardSnapshot.fen]);
 
+  // Optional Live Stockfish eval
   useEffect(() => {
     if (!showEngine) return;
     let cancelled = false;
@@ -255,6 +456,79 @@ function OpeningsContent() {
     };
   }, [showEngine, boardSnapshot.fen]);
 
+  const handleScanOpenings = async () => {
+    if (scanProgress) return;
+    const targets = unscannedOpeningGames.slice(0, 30);
+    if (targets.length === 0) return;
+
+    const ctrl = new AbortController();
+    scanAbortRef.current = ctrl;
+    setScanProgress({ done: 0, total: targets.length });
+
+    for (let i = 0; i < targets.length; i++) {
+      if (ctrl.signal.aborted) break;
+      const g = targets[i];
+      setScanProgress({ done: i, total: targets.length });
+      try {
+        const res = await scanOpeningMovesWithStockfish(g, nodesMap, {
+          maxPlies: 20,
+          depth: 10,
+          signal: ctrl.signal,
+        });
+        await db.games.put({
+          ...g,
+          openingScanned: true,
+          openingReviewMoves: res.openingReviewMoves,
+        });
+        if (res.extractedOpeningBlunders.length > 0) {
+          await db.personalBlunders.bulkPut(res.extractedOpeningBlunders);
+        }
+      } catch {
+        if (ctrl.signal.aborted) break;
+      }
+    }
+
+    setScanProgress(null);
+    scanAbortRef.current = null;
+    await loadGraph(username);
+    setToast("Finished scanning moves 1–10. Leaks (-1.5+) are now highlighted.");
+  };
+
+  const handleSwitchColor = (c: PlayerColor) => {
+    setActiveColor(c);
+    setOrientation(c);
+    setActiveLeak(null);
+    setCustomStartFen(null);
+    setMoveHistorySan([]);
+  };
+
+  const handleInspectLeak = (leak: OpeningEvalDropLeak) => {
+    setActiveLeak(leak);
+    setOrientation(leak.userColor);
+    if (leak.movesBeforeSan.length > 0) {
+      setCustomStartFen(null);
+      setMoveHistorySan(leak.movesBeforeSan);
+    } else {
+      setCustomStartFen(leak.fenBefore);
+      setMoveHistorySan([]);
+    }
+  };
+
+  const handleOpenSaveFix = (leak?: OpeningEvalDropLeak) => {
+    if (leak) {
+      const fixMoves =
+        leak.movesBeforeSan.length > 0 ? [...leak.movesBeforeSan, leak.bestMoveSan] : moveHistorySan;
+      setQuickSaveMoves(fixMoves);
+      setQuickSaveNote(
+        `Avoid ${leak.playedMoveSan} (-${(leak.avgDropCp / 100).toFixed(1)} eval drop). Play ${leak.bestMoveSan} instead.`
+      );
+    } else {
+      setQuickSaveMoves(moveHistorySan);
+      setQuickSaveNote(noteDraft);
+    }
+    setQuickSaveOpen(true);
+  };
+
   const handleSaveNodeNotes = async () => {
     const saved = await saveNodeCustomAnnotations({
       normFen: boardSnapshot.normFen,
@@ -267,13 +541,7 @@ function OpeningsContent() {
       next.set(saved.normFen, saved);
       return next;
     });
-    setToast("Saved position note & drawn arrows!");
-  };
-
-  const handleLoadMoves = (moves: string[], color: PlayerColor) => {
-    setCustomStartFen(null);
-    setMoveHistorySan(moves);
-    setOrientation(color);
+    setToast("Saved position note.");
   };
 
   const handleImportPgn = async (e: React.FormEvent) => {
@@ -287,7 +555,7 @@ function OpeningsContent() {
     const name = importOpeningName.trim() || "Imported Line";
     const id = name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
     const res = await saveQuickPrepLine({
-      movesSan: parsed.movesSan.slice(0, 24),
+      movesSan: parsed.movesSan.slice(0, 20),
       color: activeFamily.color,
       familyId: activeFamily.id,
       openingId: id,
@@ -295,11 +563,12 @@ function OpeningsContent() {
       tags: ["#plan"],
     });
     await loadGraph();
+    setCustomStartFen(null);
     setMoveHistorySan(parsed.movesSan.slice(0, 8));
     setImportPgnOpen(false);
     setImportPgnText("");
     setImportOpeningName("");
-    setToast(`Imported "${name}" (+${res.drillCardsAdded} opening drill cards).`);
+    setToast(`Imported "${name}" (+${res.drillCardsAdded} drill cards).`);
   };
 
   const handleCreateFamily = async (e: React.FormEvent) => {
@@ -310,89 +579,171 @@ function OpeningsContent() {
       id,
       name: newFamName.trim(),
       color: newFamColor,
-      subtitle: newFamSubtitle.trim() || "Custom clubbed opening system",
+      subtitle: newFamSubtitle.trim() || "Custom opening system",
       dnaSummary: newFamDna.trim() || "Custom opening pattern family.",
-      sharedBlueprint: [newFamDna.trim() || "Shared opening development & pawn-break blueprint."],
-      keyBenefits: ["Grouped under one strategic philosophy for faster learning."],
+      sharedBlueprint: [newFamDna.trim() || "Shared development and pawn-break plan."],
+      keyBenefits: ["Grouped under one strategic plan."],
       comparisonRows: [],
       openingsIncluded: [],
       createdAt: Date.now(),
     };
     await db.families.put(fam);
     setFamilies((prev) => [...prev, fam]);
-    setSelectedFamilyId(fam.id);
+    setActiveColor(fam.color);
     setOrientation(fam.color);
+    setSelectedFamilyId(fam.id);
     setNewFamilyOpen(false);
     setNewFamName("");
     setNewFamSubtitle("");
     setNewFamDna("");
-    setToast(`Created Opening System "${fam.name}"!`);
+    setToast(`Created system "${fam.name}".`);
   };
+
+  const currentMoveNum = Math.ceil(moveHistorySan.length / 2);
 
   return (
     <div className="space-y-5">
-      {/* Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight">Opening Prep</h1>
-            <Link
-              href="/guide#openings"
-              className="p-1 rounded-full hover:bg-white/10"
-              style={{ color: "var(--muted)" }}
-              title="How Opening Prep works"
-            >
-              <HelpCircle className="w-4 h-4" />
-            </Link>
-          </div>
-          <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-            Sorted by how often <span className="font-mono text-emerald-400">{username}</span> plays each system — explore lines, transpositions, and plans.
+      {/* Calm Header */}
+      <header className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight">Opening Lab</h1>
+          <p className="text-xs" style={{ color: "var(--muted)" }}>
+            Moves 1–10 · Planned repertoire lines overlaid with -1.5+ real-game leaks
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => askAi("What is my most frequently used opening?")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/25 cursor-pointer"
+          {/* White | Black Toggle */}
+          <div
+            className="inline-flex rounded-lg border p-0.5 text-xs"
+            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
           >
-            <Sparkles className="w-3.5 h-3.5" /> Ask Chess AI
-          </button>
+            {(["white", "black"] as const).map((c) => {
+              const active = activeColor === c;
+              const count = allOpeningDrops.filter((d) => d.userColor === c).length;
+              return (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => handleSwitchColor(c)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md font-medium capitalize transition-colors cursor-pointer ${
+                    active ? "bg-white/[0.09] text-[var(--text)]" : "opacity-65 hover:opacity-100"
+                  }`}
+                >
+                  <span
+                    className={`w-2 h-2 rounded-full border ${
+                      c === "white"
+                        ? "bg-stone-100 border-stone-400"
+                        : "bg-stone-900 border-stone-500"
+                    }`}
+                  />
+                  <span>{c}</span>
+                  {count > 0 && (
+                    <span className="text-[10px] font-mono text-rose-400 tabular-nums">{count}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
 
-          <button
-            type="button"
-            onClick={() => setNewFamilyOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Plus className="w-3.5 h-3.5" /> New System
-          </button>
+          {scanProgress ? (
+            <div
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs tabular-nums"
+              style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            >
+              <Cpu className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
+              <span>
+                Scanning {scanProgress.done + 1}/{scanProgress.total}
+              </span>
+              <button
+                type="button"
+                onClick={() => scanAbortRef.current?.abort()}
+                className="opacity-70 hover:opacity-100 cursor-pointer"
+                aria-label="Cancel scan"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : (
+            unscannedOpeningGames.length > 0 && (
+              <button
+                type="button"
+                onClick={handleScanOpenings}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>Scan Moves 1–10 ({Math.min(30, unscannedOpeningGames.length)})</span>
+              </button>
+            )
+          )}
 
-          <button
-            type="button"
-            onClick={() => setImportPgnOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Upload className="w-3.5 h-3.5" /> Import PGN
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const pgn = exportRepertoireToPgn([...nodesMap.values()], activeFamily?.id);
-              downloadTextFile(pgn, `${activeFamily?.id || "repertoire"}.pgn`);
-            }}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
-            style={{ borderColor: "var(--border)" }}
-          >
-            <Download className="w-3.5 h-3.5" /> Export PGN
-          </button>
+          {/* Overflow Actions Dropdown */}
+          <div className="relative" ref={actionsRef}>
+            <button
+              type="button"
+              onClick={() => setActionsOpen((o) => !o)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer"
+              style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              aria-label="Opening Lab actions"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+            {actionsOpen && (
+              <div
+                className="absolute right-0 mt-1.5 w-44 rounded-xl border shadow-xl py-1 z-30 text-xs"
+                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    setNewFamColor(activeColor);
+                    setNewFamilyOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-white/[0.05] cursor-pointer text-left"
+                >
+                  <Plus className="w-3.5 h-3.5 opacity-70" /> New System
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    setImportPgnOpen(true);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-white/[0.05] cursor-pointer text-left"
+                >
+                  <Upload className="w-3.5 h-3.5 opacity-70" /> Import PGN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActionsOpen(false);
+                    const pgn = exportRepertoireToPgn([...nodesMap.values()], activeFamily?.id);
+                    downloadTextFile(pgn, `${activeFamily?.id || "repertoire"}.pgn`);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-2 hover:bg-white/[0.05] cursor-pointer text-left"
+                >
+                  <Download className="w-3.5 h-3.5 opacity-70" /> Export PGN
+                </button>
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      </header>
+
+      {scanProgress && (
+        <div className="h-1 rounded-full overflow-hidden" style={{ backgroundColor: "var(--surface)" }}>
+          <div
+            className="h-full bg-emerald-500 transition-all duration-200"
+            style={{
+              width: `${Math.max(5, Math.round((scanProgress.done / Math.max(1, scanProgress.total)) * 100))}%`,
+            }}
+          />
+        </div>
+      )}
 
       {toast && (
-        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-200 flex items-center justify-between gap-2">
+        <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200 flex items-center justify-between gap-2">
           <span>{toast}</span>
           <button type="button" onClick={() => setToast("")} className="underline cursor-pointer">
             Dismiss
@@ -400,105 +751,52 @@ function OpeningsContent() {
         </div>
       )}
 
-      {/* Auto-Detected Most Played in Your Games Strip */}
-      {frequencies.userMostPlayed.length > 0 && (
-        <section className="space-y-2">
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-bold uppercase tracking-wide" style={{ color: "var(--muted)" }}>
-              Most Played in {username}&apos;s Games
-            </div>
-            <span className="text-[11px]" style={{ color: "var(--muted)" }}>
-              Click any opening to load on board
-            </span>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            {frequencies.userMostPlayed.slice(0, 4).map((op) => {
-              const winPct = (op.wins / op.games) * 100;
-              const drawPct = (op.draws / op.games) * 100;
-              const lossPct = (op.losses / op.games) * 100;
-              return (
-                <button
-                  key={`${op.userColor}-${op.ecoName}`}
-                  type="button"
-                  onClick={() => handleLoadMoves(op.sampleMoves.slice(0, 6), op.userColor)}
-                  className="text-left rounded-xl border p-3 hover:border-emerald-500/50 transition-colors cursor-pointer space-y-2"
-                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                        op.userColor === "white"
-                          ? "bg-slate-100 text-slate-900"
-                          : "bg-slate-800 text-slate-100 border border-slate-600"
-                      }`}
-                    >
-                      {op.userColor}
-                    </span>
-                    <span className="text-[11px] font-mono text-emerald-400 font-semibold">
-                      {op.games} games · {op.winRate}%
-                    </span>
-                  </div>
-                  <div className="text-xs font-semibold truncate" title={op.ecoName}>
-                    {op.ecoName}
-                  </div>
-                  <div className="h-1.5 rounded-full overflow-hidden flex bg-slate-800">
-                    <div className="bg-emerald-500" style={{ width: `${winPct}%` }} />
-                    <div className="bg-slate-400" style={{ width: `${drawPct}%` }} />
-                    <div className="bg-rose-500" style={{ width: `${lossPct}%` }} />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+      {/* Single Compact Row of System Pills (Active Color Only) */}
+      {colorFamilies.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {colorFamilies.map((fam) => {
+            const active = fam.id === activeFamily?.id;
+            const stat = frequencies.byFamilyId[fam.id];
+            const famLeaks = colorDrops.filter((d) => d.familyId === fam.id).length;
+            return (
+              <button
+                key={fam.id}
+                type="button"
+                onClick={() => {
+                  setSelectedFamilyId(fam.id);
+                  setOrientation(fam.color);
+                }}
+                className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
+                  active
+                    ? "border-emerald-500/50 bg-emerald-500/12 text-[var(--text)]"
+                    : "hover:bg-white/[0.04]"
+                }`}
+                style={
+                  !active
+                    ? { backgroundColor: "var(--surface)", borderColor: "var(--border)", color: "var(--muted)" }
+                    : undefined
+                }
+              >
+                <span className="font-medium">{fam.name}</span>
+                <span className="tabular-nums opacity-75">
+                  {stat?.games || 0}g · {stat?.winRate || 0}%
+                </span>
+                {famLeaks > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 text-[10px] font-mono tabular-nums">
+                    {famLeaks} leak{famLeaks === 1 ? "" : "s"}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       )}
 
-      {/* Pattern-Clubbed Opening Systems (Sorted by Frequency) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-        {families.map((fam) => {
-          const active = fam.id === activeFamily?.id;
-          const stat = frequencies.byFamilyId[fam.id];
-          return (
-            <button
-              key={fam.id}
-              type="button"
-              onClick={() => {
-                setSelectedFamilyId(fam.id);
-                setOrientation(fam.color);
-              }}
-              className={`text-left rounded-xl border p-3.5 transition-colors cursor-pointer ${
-                active ? "border-emerald-500 bg-emerald-500/10" : "hover:bg-white/5"
-              }`}
-              style={!active ? { backgroundColor: "var(--surface)", borderColor: "var(--border)" } : undefined}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                    fam.color === "white"
-                      ? "bg-slate-100 text-slate-900"
-                      : "bg-slate-800 text-slate-100 border border-slate-600"
-                  }`}
-                >
-                  {fam.color}
-                </span>
-                <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300">
-                  {stat?.games || 0} games · {stat?.winRate || 0}% win
-                </span>
-              </div>
-              <div className="text-sm font-bold mt-2">{fam.name}</div>
-              <div className="text-xs mt-0.5 line-clamp-1" style={{ color: "var(--muted)" }}>
-                {fam.subtitle}
-              </div>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Main Clean Two-Column Workspace */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        {/* Left: Board + Controls + Frequency-Sorted Family Openings */}
+      {/* Clean 2-Column Workspace */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+        {/* Left: Board + Controls + Planned Lines */}
         <div
-          className="xl:col-span-5 rounded-2xl border p-4 space-y-3"
+          className="xl:col-span-5 rounded-xl border p-4 space-y-3"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
         >
           <InteractiveBoard
@@ -506,9 +804,12 @@ function OpeningsContent() {
             orientation={orientation}
             interactive={true}
             lastMove={boardSnapshot.lastMove}
-            arrows={arrowsDraft}
+            arrows={displayArrows}
             circles={circlesDraft}
-            onMove={(mv) => setMoveHistorySan((prev) => [...prev, mv.san])}
+            onMove={(mv) => {
+              setActiveLeak(null);
+              setMoveHistorySan((prev) => [...prev, mv.san]);
+            }}
             onDrawChange={(newArrows, newCircles) => {
               setArrowsDraft(newArrows);
               setCirclesDraft(newCircles);
@@ -520,19 +821,23 @@ function OpeningsContent() {
               <button
                 type="button"
                 onClick={() => {
+                  setActiveLeak(null);
                   setCustomStartFen(null);
                   setMoveHistorySan([]);
                 }}
-                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer flex items-center gap-1"
+                className="px-2.5 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer inline-flex items-center gap-1"
                 style={{ borderColor: "var(--border)" }}
               >
                 <RotateCcw className="w-3.5 h-3.5" /> Start
               </button>
               <button
                 type="button"
-                onClick={() => setMoveHistorySan((p) => p.slice(0, -1))}
+                onClick={() => {
+                  setActiveLeak(null);
+                  setMoveHistorySan((p) => p.slice(0, -1));
+                }}
                 disabled={moveHistorySan.length === 0}
-                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer flex items-center gap-1 disabled:opacity-40"
+                className="px-2.5 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer inline-flex items-center gap-1 disabled:opacity-40"
                 style={{ borderColor: "var(--border)" }}
               >
                 <ChevronLeft className="w-3.5 h-3.5" /> Back
@@ -540,71 +845,121 @@ function OpeningsContent() {
               <button
                 type="button"
                 onClick={() => setOrientation((o) => (o === "white" ? "black" : "white"))}
-                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/5 cursor-pointer"
+                className="p-1.5 rounded-lg border hover:bg-white/[0.04] cursor-pointer"
                 style={{ borderColor: "var(--border)" }}
                 title="Flip board"
               >
                 <FlipVertical2 className="w-3.5 h-3.5" />
               </button>
+              <span
+                className={`text-[11px] font-mono tabular-nums px-2 py-1 rounded border ${
+                  currentMoveNum <= 10 ? "text-emerald-400" : "text-amber-300"
+                }`}
+                style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
+              >
+                Move {currentMoveNum}/10
+              </span>
             </div>
 
             <button
               type="button"
-              onClick={() => setQuickSaveOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+              onClick={() => handleOpenSaveFix(activeLeak || undefined)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
             >
-              <BookmarkPlus className="w-3.5 h-3.5" /> Save Line
+              <BookmarkPlus className="w-3.5 h-3.5" /> Save Fix to Prep
             </button>
           </div>
 
           <div
-            className="rounded-lg border px-3 py-2 text-xs font-mono"
+            className="rounded-lg border px-3 py-2 text-xs font-mono leading-relaxed"
             style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
           >
             {moveHistorySan.length > 0
-              ? moveHistorySan.map((m, i) => (i % 2 === 0 ? `${Math.floor(i / 2) + 1}.${m}` : m)).join(" ")
-              : "Starting Position — play moves or select an opening below"}
+              ? moveHistorySan
+                  .map((m, i) => (i % 2 === 0 ? `${Math.floor(i / 2) + 1}.${m}` : m))
+                  .join(" ")
+              : "Starting position — play moves or load a planned line / leak."}
           </div>
 
-          {/* Openings in Selected Family (Sorted by Frequency) */}
-          <div className="space-y-1.5">
-            <div className="text-[11px] font-semibold uppercase tracking-wide" style={{ color: "var(--muted)" }}>
-              Branches in {activeFamily?.name}
+          {activeLeak && activeLeak.normFenBefore === boardSnapshot.normFen && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs space-y-1">
+              <div className="flex items-center justify-between gap-2 font-medium">
+                <span>
+                  Move {activeLeak.moveNumber} leak:{" "}
+                  <span className="font-mono text-rose-400">{activeLeak.playedMoveSan}</span>{" "}
+                  (red) vs{" "}
+                  <span className="font-mono text-emerald-400">{activeLeak.bestMoveSan}</span>{" "}
+                  (green)
+                </span>
+                <span className="font-mono text-rose-400 tabular-nums">
+                  -{(activeLeak.avgDropCp / 100).toFixed(1)}
+                </span>
+              </div>
+              <p className="text-[11px]" style={{ color: "var(--muted)" }}>
+                {activeLeak.coachSummary}
+              </p>
             </div>
-            <div className="space-y-1.5">
-              {familyOpenings.map((op) => {
-                const opStat = frequencies.byOpeningId[op.id];
-                return (
-                  <button
-                    key={op.id}
-                    type="button"
-                    onClick={() => handleLoadMoves(op.startMovesSan, op.color)}
-                    className="w-full text-left px-3 py-2 rounded-xl border text-xs hover:border-emerald-500/50 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                  >
-                    <span className="font-medium truncate">{op.name}</span>
-                    <span className="font-mono text-[11px] text-emerald-400 shrink-0">
-                      {opStat?.games || 0}g · {opStat?.winRate || 0}%
-                    </span>
-                  </button>
-                );
-              })}
+          )}
+
+          {/* Compact Planned Lines in Selected System */}
+          {familyOpenings.length > 0 && (
+            <div className="pt-2 space-y-1.5">
+              <div
+                className="text-[11px] font-medium uppercase tracking-wide"
+                style={{ color: "var(--muted)" }}
+              >
+                Planned Lines · {activeFamily?.name}
+              </div>
+              <div className="divide-y rounded-lg border overflow-hidden" style={{ borderColor: "var(--border)" }}>
+                {familyOpenings.map((op) => {
+                  const opStat = frequencies.byOpeningId[op.id];
+                  const opLeakCount = colorDrops.filter((d) =>
+                    d.openingName.toLowerCase().includes(op.name.toLowerCase().split("—")[0].trim())
+                  ).length;
+                  return (
+                    <button
+                      key={op.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveLeak(null);
+                        setCustomStartFen(null);
+                        setMoveHistorySan(op.startMovesSan);
+                        setOrientation(op.color);
+                      }}
+                      className="w-full text-left px-3 py-2 text-xs hover:bg-white/[0.04] transition-colors cursor-pointer flex items-center justify-between gap-2"
+                      style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                    >
+                      <span className="font-medium truncate">{op.name}</span>
+                      <span className="flex items-center gap-2 shrink-0 tabular-nums text-[11px]">
+                        <span style={{ color: "var(--muted)" }}>
+                          {opStat?.games || 0}g · {opStat?.winRate || 0}%
+                        </span>
+                        {opLeakCount > 0 && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-400" title={`${opLeakCount} leak(s)`} />
+                        )}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
-        {/* Right: Clean Tabbed Workspace (My Lines | Master Stats | Plans & Notes) */}
+        {/* Right: 3 Focused Tabs */}
         <div
-          className="xl:col-span-7 rounded-2xl border p-4 space-y-4 h-fit"
+          className="xl:col-span-7 rounded-xl border p-5 space-y-4"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
         >
-          {/* Segmented Tabs + Quick Drill CTA */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3" style={{ borderColor: "var(--border)" }}>
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-b pb-3"
+            style={{ borderColor: "var(--border)" }}
+          >
             <div className="flex gap-1.5">
               {(
                 [
-                  { id: "lines", label: "My Lines" },
-                  { id: "master", label: "Master Stats" },
+                  { id: "leaks", label: `Leaks (-1.5+)${colorDrops.length ? ` · ${colorDrops.length}` : ""}` },
+                  { id: "lines", label: "My Lines & Real Games" },
                   { id: "plans", label: "Plans & Notes" },
                 ] as const
               ).map((t) => (
@@ -612,102 +967,265 @@ function OpeningsContent() {
                   key={t.id}
                   type="button"
                   onClick={() => setRightTab(t.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer ${
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer transition-colors ${
                     rightTab === t.id
-                      ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-300"
-                      : "hover:bg-white/5"
+                      ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                      : "border-transparent hover:bg-white/[0.04]"
                   }`}
-                  style={rightTab !== t.id ? { borderColor: "var(--border)" } : undefined}
+                  style={rightTab !== t.id ? { color: "var(--muted)" } : undefined}
                 >
                   {t.label}
                 </button>
               ))}
             </div>
-
-            {activeFamily && (
-              <Link
-                href={`/practice?tab=drills&family=${encodeURIComponent(activeFamily.id)}`}
-                className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold inline-flex items-center gap-1.5"
-              >
-                <Compass className="w-3.5 h-3.5" /> Drill This System
-              </Link>
-            )}
           </div>
 
-          {/* TAB 1: MY LINES & TRANSPOSITIONS */}
+          {/* TAB 1: LEAKS (-1.5+) */}
+          {rightTab === "leaks" && (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: "all", label: "All (-1.5+)" },
+                    { id: "deviation", label: "Repertoire Deviations" },
+                    { id: "unprepped", label: "Unprepped (< Move 10)" },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setLeakFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-md text-xs border cursor-pointer ${
+                      leakFilter === f.id
+                        ? "bg-white/[0.08] border-white/20 text-[var(--text)]"
+                        : "border-transparent hover:bg-white/[0.04]"
+                    }`}
+                    style={leakFilter !== f.id ? { color: "var(--muted)" } : undefined}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {openingScannedCount === 0 ? (
+                <div
+                  className="rounded-xl border p-8 text-center space-y-3"
+                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                >
+                  <div className="text-sm font-medium">No opening scans yet</div>
+                  <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
+                    Scan moves 1–10 across your last 30 games with local Stockfish 19 to uncover every -1.5+ eval drop and deviation from your prep.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={Boolean(scanProgress) || unscannedOpeningGames.length === 0}
+                    onClick={handleScanOpenings}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    <Cpu className="w-3.5 h-3.5" />
+                    <span>Scan Moves 1–10 Across Last {Math.min(30, unscannedOpeningGames.length || 30)} Games</span>
+                  </button>
+                </div>
+              ) : filteredDrops.length === 0 ? (
+                <div
+                  className="rounded-xl border p-6 text-center text-xs"
+                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)", color: "var(--muted)" }}
+                >
+                  No matching -1.5+ eval drops in moves 1–10 for {activeColor} under this filter.
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[560px] overflow-y-auto scroller pr-1">
+                  {filteredDrops.map((leak) => {
+                    const isSelected = activeLeak?.key === leak.key;
+                    return (
+                      <div
+                        key={leak.key}
+                        className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
+                          isSelected ? "border-emerald-500/50 bg-emerald-500/[0.06]" : ""
+                        }`}
+                        style={
+                          !isSelected
+                            ? { backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }
+                            : undefined
+                        }
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-medium truncate">{leak.openingName}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
+                                  leak.isRepertoireDeviation
+                                    ? "bg-amber-500/15 text-amber-300"
+                                    : "bg-white/[0.06] text-[var(--muted)]"
+                                }`}
+                              >
+                                {leak.isRepertoireDeviation ? "Deviated from Prep" : "Unprepped Trap"}
+                              </span>
+                            </div>
+                            <div className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+                              Move {leak.moveNumber} · {leak.occurrences}× reached · Played{" "}
+                              <span className="font-mono text-rose-400">{leak.playedMoveSan}</span> ·{" "}
+                              {leak.isRepertoireDeviation && leak.expectedPrepMoves.length > 0 ? (
+                                <>
+                                  Prep{" "}
+                                  <span className="font-mono text-emerald-400">
+                                    {leak.expectedPrepMoves.join(" / ")}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  Best{" "}
+                                  <span className="font-mono text-emerald-400">{leak.bestMoveSan}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <div className="text-sm font-semibold font-mono text-rose-400 tabular-nums">
+                              -{(leak.avgDropCp / 100).toFixed(1)}
+                            </div>
+                            <div className="text-[10px]" style={{ color: "var(--muted)" }}>
+                              {leak.motif}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleInspectLeak(leak)}
+                            className="px-2.5 py-1 rounded-md border text-xs font-medium hover:bg-white/[0.05] cursor-pointer"
+                            style={{ borderColor: "var(--border)" }}
+                          >
+                            Load on Board
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenSaveFix(leak)}
+                            className="px-2.5 py-1 rounded-md bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 text-xs font-medium cursor-pointer"
+                          >
+                            Save Fix to Prep
+                          </button>
+                          <Link
+                            href={`/games?game=${encodeURIComponent(leak.sampleGameId)}&ply=${leak.samplePly}`}
+                            className="text-xs hover:underline ml-auto"
+                            style={{ color: "var(--muted)" }}
+                          >
+                            Game →
+                          </Link>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* TAB 2: MY LINES & REAL GAMES (UNIFIED) */}
           {rightTab === "lines" && (
             <div className="space-y-4">
-              {activeNode && activeNode.transpositionNames.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {activeNode.transpositionNames.length > 1 && (
-                    <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/40 inline-flex items-center gap-1">
-                      <GitBranch className="w-3 h-3" /> Transposes ({activeNode.transpositionNames.length} lines meet here)
-                    </span>
-                  )}
-                  {activeNode.transpositionNames.map((name) => (
-                    <span
-                      key={name}
-                      className="px-2 py-0.5 rounded-full text-[11px] border"
-                      style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                    >
-                      {name}
-                    </span>
-                  ))}
+              <div className="flex items-center justify-between text-xs" style={{ color: "var(--muted)" }}>
+                <span>
+                  Reached in <strong className="text-[var(--text)] tabular-nums">{unifiedMoves.totalReached}</strong>{" "}
+                  of your {activeColor} games
+                </span>
+                <span>Click any move to step forward</span>
+              </div>
+
+              {unifiedMoves.rows.length === 0 ? (
+                <div
+                  className="rounded-xl border p-6 text-center text-xs"
+                  style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)", color: "var(--muted)" }}
+                >
+                  No planned or played moves recorded from this exact position yet. Play moves on the board and click{" "}
+                  <strong>Save Fix to Prep</strong>.
+                </div>
+              ) : (
+                <div className="table-wrapper">
+                  <table className="chess-table">
+                    <thead>
+                      <tr>
+                        <th>Move</th>
+                        <th>Status</th>
+                        <th>Games</th>
+                        <th>W / D / L</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {unifiedMoves.rows.map((row) => {
+                        const total = row.games;
+                        const wPct = total ? Math.round((row.wins / total) * 100) : 0;
+                        const dPct = total ? Math.round((row.draws / total) * 100) : 0;
+                        const lPct = total ? Math.max(0, 100 - wPct - dPct) : 0;
+                        return (
+                          <tr
+                            key={row.san}
+                            onClick={() => {
+                              setActiveLeak(null);
+                              setMoveHistorySan((p) => [...p, row.san]);
+                            }}
+                            className="cursor-pointer"
+                          >
+                            <th className="font-mono font-semibold text-sm">
+                              <span className={row.inPrep ? "text-emerald-400" : ""}>{row.san}</span>
+                            </th>
+                            <td>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-medium ${
+                                    row.inPrep
+                                      ? "bg-emerald-500/15 text-emerald-300"
+                                      : "bg-white/[0.06] text-[var(--muted)]"
+                                  }`}
+                                >
+                                  {row.inPrep ? "In Prep" : "Played (Not in Prep)"}
+                                </span>
+                                {row.leak && (
+                                  <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 text-[10px] font-mono tabular-nums">
+                                    -{(row.leak.avgDropCp / 100).toFixed(1)}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="tabular-nums text-xs">{total}</td>
+                            <td>
+                              {total > 0 ? (
+                                <div className="flex items-center gap-2">
+                                  <div className="w-24 h-1.5 rounded-full overflow-hidden flex bg-black/30">
+                                    <div className="bg-emerald-500" style={{ width: `${wPct}%` }} />
+                                    <div className="bg-stone-400" style={{ width: `${dPct}%` }} />
+                                    <div className="bg-rose-400" style={{ width: `${lPct}%` }} />
+                                  </div>
+                                  <span className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+                                    {row.winRate}%
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                                  Planned
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               )}
 
-              <div className="space-y-2">
-                <div className="text-xs font-medium" style={{ color: "var(--muted)" }}>
-                  Saved Replies from This Position (click to step):
-                </div>
-                {activeNode && activeNode.edges.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {activeNode.edges.map((edge) => (
-                      <button
-                        key={`${edge.openingId}-${edge.uci}`}
-                        type="button"
-                        onClick={() => setMoveHistorySan((prev) => [...prev, edge.san])}
-                        className="text-left p-3 rounded-xl border hover:border-emerald-500/50 transition-colors cursor-pointer"
-                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono font-bold text-sm text-emerald-400">
-                            {edge.san}
-                          </span>
-                          <span className="text-[10px]" style={{ color: "var(--muted)" }}>
-                            {edge.openingName}
-                          </span>
-                        </div>
-                        {edge.note && (
-                          <p className="text-[11px] mt-1 line-clamp-2" style={{ color: "var(--muted)" }}>
-                            {edge.note}
-                          </p>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <div
-                    className="text-xs p-4 rounded-xl border"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)", color: "var(--muted)" }}
-                  >
-                    No saved moves from this exact position yet. Play moves on the board and click{" "}
-                    <strong>Save Line</strong> to store it.
-                  </div>
-                )}
-              </div>
-
-              {/* Optional Stockfish Check */}
-              <div className="pt-2 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
-                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
+              {/* Optional Live Engine */}
+              <div className="pt-3 border-t space-y-2" style={{ borderColor: "var(--border)" }}>
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: "var(--muted)" }}>
                   <input
                     type="checkbox"
                     checked={showEngine}
                     onChange={(e) => setShowEngine(e.target.checked)}
                   />
-                  <span className="flex items-center gap-1">
-                    <Cpu className="w-3.5 h-3.5 text-emerald-400" /> Show Live Stockfish 19 Eval
-                  </span>
+                  <span>Live Stockfish Eval</span>
                 </label>
                 {showEngine && engineEval && (
                   <div
@@ -716,7 +1234,7 @@ function OpeningsContent() {
                   >
                     {engineEval.lines.map((l) => (
                       <div key={l.multipv} className="flex items-center gap-2">
-                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 tabular-nums">
                           {formatEvalLabel(l.cpWhite, l.mateWhite)}
                         </span>
                         <span className="truncate">{l.pvSan.join(" ")}</span>
@@ -728,107 +1246,13 @@ function OpeningsContent() {
             </div>
           )}
 
-          {/* TAB 2: MASTER STATS (Lichess Explorer) */}
-          {rightTab === "master" && (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
-                  <Globe className="w-4 h-4 text-sky-400" />
-                  <h2 className="text-sm font-bold">Lichess Opening Explorer</h2>
-                </div>
-                <div className="flex items-center gap-2">
-                  <select
-                    value={explorerSource}
-                    onChange={(e) => setExplorerSource(e.target.value as "masters" | "lichess")}
-                    className="rounded-lg border px-2 py-1 text-xs"
-                    style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                  >
-                    <option value="masters">Masters Database</option>
-                    <option value="lichess">Club Rating Band (Token)</option>
-                  </select>
-                  {explorerSource === "lichess" && (
-                    <input
-                      type="password"
-                      value={lichessToken}
-                      onChange={(e) => setLichessToken(e.target.value)}
-                      placeholder="Optional Lichess token"
-                      className="rounded-lg border px-2 py-1 text-xs w-36"
-                      style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
-                    />
-                  )}
-                </div>
-              </div>
-
-              {explorerNote && <p className="text-[11px] text-amber-300">{explorerNote}</p>}
-
-              <div className="table-wrapper">
-                <table className="chess-table">
-                  <thead>
-                    <tr>
-                      <th>Move</th>
-                      <th>Games</th>
-                      <th>White / Draw / Black</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {explorerLoading ? (
-                      <tr>
-                        <td colSpan={3} className="text-center text-xs py-6" style={{ color: "var(--muted)" }}>
-                          Querying Lichess database...
-                        </td>
-                      </tr>
-                    ) : explorerMoves.length === 0 ? (
-                      <tr>
-                        <td colSpan={3} className="text-center text-xs py-6" style={{ color: "var(--muted)" }}>
-                          No master games reached this exact position.
-                        </td>
-                      </tr>
-                    ) : (
-                      explorerMoves.map((m) => {
-                        const total = m.white + m.draws + m.black;
-                        const wPct = total ? Math.round((m.white / total) * 100) : 0;
-                        const dPct = total ? Math.round((m.draws / total) * 100) : 0;
-                        const bPct = Math.max(0, 100 - wPct - dPct);
-                        return (
-                          <tr
-                            key={m.uci}
-                            onClick={() => setMoveHistorySan((prev) => [...prev, m.san])}
-                            className="cursor-pointer"
-                          >
-                            <th className="font-mono font-bold text-emerald-400">{m.san}</th>
-                            <td className="font-mono text-xs">{total.toLocaleString()}</td>
-                            <td>
-                              <div className="flex items-center gap-2">
-                                <div className="flex-1 h-2.5 rounded overflow-hidden flex min-w-[120px]">
-                                  <div className="bg-slate-100" style={{ width: `${wPct}%` }} />
-                                  <div className="bg-slate-400" style={{ width: `${dPct}%` }} />
-                                  <div className="bg-slate-800" style={{ width: `${bPct}%` }} />
-                                </div>
-                                <span className="text-[11px] font-mono w-24 text-right" style={{ color: "var(--muted)" }}>
-                                  {wPct}/{dPct}/{bPct}%
-                                </span>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
           {/* TAB 3: PLANS & NOTES */}
           {rightTab === "plans" && (
-            <div className="space-y-4">
-              {/* Position Note & Right-Click Arrows */}
+            <div className="space-y-5">
               <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <label className="font-semibold">
-                    Position Note (Right-click board to draw arrows/circles)
-                  </label>
-                  <span className="text-[11px]" style={{ color: "var(--muted)" }}>
+                  <label className="font-medium">Position Note (right-click board to draw arrows)</label>
+                  <span className="tabular-nums" style={{ color: "var(--muted)" }}>
                     {arrowsDraft.length} arrows · {circlesDraft.length} circles
                   </span>
                 </div>
@@ -836,36 +1260,35 @@ function OpeningsContent() {
                   rows={3}
                   value={noteDraft}
                   onChange={(e) => setNoteDraft(e.target.value)}
-                  placeholder="Write strategic plan, pawn break ideas, or why a trap works..."
-                  className="w-full rounded-xl border p-2.5 text-xs"
+                  placeholder="Write strategic plan, pawn break idea, or trap warning..."
+                  className="w-full rounded-lg border p-2.5 text-xs"
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 />
                 <div className="flex justify-end">
                   <button
                     type="button"
                     onClick={handleSaveNodeNotes}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
                   >
-                    <Save className="w-3.5 h-3.5" /> Save Note &amp; Arrows
+                    <Save className="w-3.5 h-3.5" /> Save Note
                   </button>
                 </div>
               </div>
 
-              {/* Clean System Blueprint */}
               {activeFamily && (
                 <div
-                  className="rounded-xl border p-3.5 space-y-2"
+                  className="rounded-xl border p-4 space-y-2.5"
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
-                  <div className="flex items-center justify-between">
-                    <div className="text-xs font-bold text-emerald-400">
-                      {activeFamily.name} — Core Blueprint
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-emerald-400">
+                      {activeFamily.name} — Strategic Blueprint
                     </div>
                     <Link
                       href={`/practice?tab=drills&family=${encodeURIComponent(activeFamily.id)}`}
                       className="text-xs text-emerald-400 hover:underline inline-flex items-center gap-1"
                     >
-                      Practice <ArrowRight className="w-3 h-3" />
+                      <Compass className="w-3 h-3" /> Drill This System
                     </Link>
                   </div>
                   <p className="text-xs leading-relaxed" style={{ color: "var(--muted)" }}>
@@ -878,6 +1301,69 @@ function OpeningsContent() {
                   </ul>
                 </div>
               )}
+
+              {/* Collapsible Master Stats Lookup */}
+              <div className="rounded-xl border overflow-hidden" style={{ borderColor: "var(--border)" }}>
+                <button
+                  type="button"
+                  onClick={() => setMasterOpen((o) => !o)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-medium hover:bg-white/[0.03] cursor-pointer"
+                  style={{ backgroundColor: "var(--surface-2)" }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5 opacity-70" />
+                    <span>Master Database Lookup</span>
+                  </span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${masterOpen ? "rotate-180" : ""}`} />
+                </button>
+                {masterOpen && (
+                  <div className="p-3">
+                    {explorerLoading ? (
+                      <p className="text-xs py-2 text-center" style={{ color: "var(--muted)" }}>
+                        Querying Masters database...
+                      </p>
+                    ) : explorerMoves.length === 0 ? (
+                      <p className="text-xs py-2 text-center" style={{ color: "var(--muted)" }}>
+                        No master games reached this exact position.
+                      </p>
+                    ) : (
+                      <table className="chess-table">
+                        <thead>
+                          <tr>
+                            <th>Move</th>
+                            <th>Games</th>
+                            <th>White / Draw / Black</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {explorerMoves.map((m) => {
+                            const total = m.white + m.draws + m.black;
+                            const wPct = total ? Math.round((m.white / total) * 100) : 0;
+                            const dPct = total ? Math.round((m.draws / total) * 100) : 0;
+                            const bPct = Math.max(0, 100 - wPct - dPct);
+                            return (
+                              <tr
+                                key={m.uci}
+                                onClick={() => {
+                                  setActiveLeak(null);
+                                  setMoveHistorySan((p) => [...p, m.san]);
+                                }}
+                                className="cursor-pointer"
+                              >
+                                <th className="font-mono text-emerald-400">{m.san}</th>
+                                <td className="tabular-nums text-xs">{total.toLocaleString()}</td>
+                                <td className="tabular-nums text-xs" style={{ color: "var(--muted)" }}>
+                                  {wPct}% / {dPct}% / {bPct}%
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -886,9 +1372,9 @@ function OpeningsContent() {
       <QuickSavePrepModal
         open={quickSaveOpen}
         onClose={() => setQuickSaveOpen(false)}
-        movesSan={moveHistorySan}
-        defaultColor={activeFamily?.color || orientation}
-        defaultNote={noteDraft}
+        movesSan={quickSaveMoves}
+        defaultColor={activeColor}
+        defaultNote={quickSaveNote}
         arrows={arrowsDraft}
         circles={circlesDraft}
         onSaved={(msg) => {
@@ -900,7 +1386,7 @@ function OpeningsContent() {
       <ModalDialog
         open={importPgnOpen}
         onClose={() => setImportPgnOpen(false)}
-        title="Import PGN Line into Active System"
+        title="Import PGN Line"
       >
         <form onSubmit={handleImportPgn} className="space-y-3">
           <div>
@@ -942,7 +1428,7 @@ function OpeningsContent() {
             </button>
             <button
               type="submit"
-              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium cursor-pointer"
             >
               Import &amp; Generate Drills
             </button>
@@ -965,7 +1451,7 @@ function OpeningsContent() {
               required
               value={newFamName}
               onChange={(e) => setNewFamName(e.target.value)}
-              placeholder="e.g. White d4-c4 Catalan / Queen's Gambit"
+              placeholder="e.g. White d4-c4 Catalan"
               className="w-full rounded-lg border px-3 py-2 text-sm"
               style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
             />
@@ -1021,7 +1507,7 @@ function OpeningsContent() {
             </button>
             <button
               type="submit"
-              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium cursor-pointer"
             >
               Create System
             </button>
@@ -1034,8 +1520,14 @@ function OpeningsContent() {
 
 export default function OpeningsPage() {
   return (
-    <Suspense fallback={<div className="p-6 text-sm">Loading Opening Prep...</div>}>
-      <OpeningsContent />
+    <Suspense
+      fallback={
+        <div className="py-12 text-center text-xs" style={{ color: "var(--muted)" }}>
+          Loading Opening Lab...
+        </div>
+      }
+    >
+      <OpeningLabContent />
     </Suspense>
   );
 }

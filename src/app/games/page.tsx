@@ -743,18 +743,16 @@ function GamesContent() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold tracking-tight">Games &amp; Review Studio</h1>
-            <Link
-              href="/guide#games-review"
-              className="p-1 rounded-full hover:bg-white/10"
-              style={{ color: "var(--muted)" }}
-              title="How Review Studio works"
+            <h1 className="text-xl font-semibold tracking-tight">Games Archive</h1>
+            <span
+              className="text-[10px] px-2 py-0.5 rounded border"
+              style={{ borderColor: "var(--border)", color: "var(--muted)" }}
             >
-              <HelpCircle className="w-4 h-4" />
-            </Link>
+              Secondary
+            </span>
           </div>
           <p className="text-xs mt-0.5" style={{ color: "var(--muted)" }}>
-            Free Chess.com-style Stockfish 19 review for <span className="font-mono text-emerald-400">{username}</span> — move badges, Retry Blunder, and Explain Deeper.
+            Evidence archive for <span className="font-mono text-emerald-400">@{username}</span> — open any game locally or jump to Chess.com.
           </p>
         </div>
 

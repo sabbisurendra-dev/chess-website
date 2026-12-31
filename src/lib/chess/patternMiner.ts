@@ -1,5 +1,13 @@
 import { Chess } from "chess.js";
-import type { OpeningSummary, PatternFamily, PlayerColor, StoredGame } from "@/types/chess";
+import type {
+  OpeningSummary,
+  PatternFamily,
+  PersonalBlunderPuzzle,
+  PlayerColor,
+  RepertoireNode,
+  StoredGame,
+} from "@/types/chess";
+import { classifyBlunderMotif } from "./coach";
 import { normalizeFen, START_FEN } from "./fen";
 
 export interface OpeningLeak {
@@ -525,4 +533,743 @@ export function computeOpeningFrequencies(
     .sort((a, b) => b.games - a.games || b.winRate - a.winRate);
 
   return { byOpeningId, byFamilyId, userMostPlayed };
+}
+
+export interface OpeningEvalDropLeak {
+  key: string;
+  normFenBefore: string;
+  fenBefore: string;
+  moveNumber: number;
+  userColor: PlayerColor;
+  movesBeforeSan: string[];
+  playedMoveSan: string;
+  playedMoveUci: string;
+  bestMoveSan: string;
+  bestMoveUci: string;
+  pvSan: string[];
+  refutationPvSan: string[];
+  occurrences: number;
+  avgDropCp: number;
+  maxDropCp: number;
+  motif: string;
+  openingName: string;
+  familyId: string | null;
+  isRepertoireDeviation: boolean;
+  expectedPrepMoves: string[];
+  sampleGameId: string;
+  sampleGameUrl: string;
+  samplePly: number;
+  gameIds: string[];
+  coachSummary: string;
+}
+
+export function detectOpeningEvalDrops(
+  games: StoredGame[],
+  repertoireNodes: Map<string, RepertoireNode>,
+  options?: { maxMove?: number; minDropCp?: number; families?: PatternFamily[]; openings?: OpeningSummary[] }
+): OpeningEvalDropLeak[] {
+  const maxPly = (options?.maxMove ?? 10) * 2;
+  const minDropCp = options?.minDropCp ?? 150;
+  const openings = options?.openings || [];
+
+  const buckets = new Map<
+    string,
+    {
+      normFenBefore: string;
+      fenBefore: string;
+      moveNumber: number;
+      userColor: PlayerColor;
+      movesBeforeSan: string[];
+      playedMoveSan: string;
+      playedMoveUci: string;
+      bestMoveSan: string;
+      bestMoveUci: string;
+      pvSan: string[];
+      refutationPvSan: string[];
+      dropSum: number;
+      maxDropCp: number;
+      occurrences: number;
+      motif: string;
+      openingName: string;
+      familyId: string | null;
+      isRepertoireDeviation: boolean;
+      expectedPrepMoves: string[];
+      sampleGameId: string;
+      sampleGameUrl: string;
+      samplePly: number;
+      sampleTime: number;
+      gameIds: string[];
+      coachSummary: string;
+    }
+  >();
+
+  for (const g of games) {
+    const sourcePlies = g.reviewMoves && g.reviewMoves.length > 0 ? g.reviewMoves : g.openingReviewMoves;
+    if (!sourcePlies || sourcePlies.length === 0) continue;
+
+    let matchedFamilyId: string | null = null;
+    for (const op of openings) {
+      if (gameMatchesOpening(g, op)) {
+        matchedFamilyId = op.familyId;
+        break;
+      }
+    }
+
+    for (const ply of sourcePlies) {
+      if (ply.ply > maxPly) continue;
+      const moverColor: PlayerColor = ply.ply % 2 === 1 ? "white" : "black";
+      if (moverColor !== g.userColor) continue;
+
+      const signedDrop =
+        moverColor === "white"
+          ? ply.evalBeforeCp - ply.evalAfterCp
+          : ply.evalAfterCp - ply.evalBeforeCp;
+      const dropCp = Math.max(ply.cpLoss || 0, signedDrop);
+
+      if (dropCp < minDropCp) continue;
+      if (!ply.bestMoveUci || ply.bestMoveUci === ply.moveUci) continue;
+
+      const normFenBefore = normalizeFen(ply.fenBefore);
+      const repNode = repertoireNodes.get(normFenBefore);
+      const repEdgesForColor = repNode
+        ? repNode.edges.filter((e) => {
+            const matchedOp = openings.find((o) => o.id === e.openingId);
+            return matchedOp ? matchedOp.color === g.userColor : true;
+          })
+        : [];
+      const isRepMatch = repEdgesForColor.some(
+        (e) => e.uci === ply.moveUci || e.san === ply.moveSan
+      );
+      const isRepertoireDeviation = repEdgesForColor.length > 0 && !isRepMatch;
+      const expectedPrepMoves = [...new Set(repEdgesForColor.map((e) => e.san))];
+
+      const key = `${normFenBefore}::${ply.moveSan}`;
+      const existing = buckets.get(key);
+      if (existing) {
+        existing.occurrences++;
+        existing.dropSum += dropCp;
+        if (dropCp > existing.maxDropCp) {
+          existing.maxDropCp = dropCp;
+        }
+        if (!existing.gameIds.includes(g.id)) {
+          existing.gameIds.push(g.id);
+        }
+        if (g.endTime > existing.sampleTime) {
+          existing.sampleTime = g.endTime;
+          existing.sampleGameId = g.id;
+          existing.sampleGameUrl = g.url;
+          existing.samplePly = ply.ply;
+        }
+        if (isRepertoireDeviation) {
+          existing.isRepertoireDeviation = true;
+          existing.expectedPrepMoves = expectedPrepMoves;
+        }
+        if (!existing.familyId && matchedFamilyId) {
+          existing.familyId = matchedFamilyId;
+        }
+      } else {
+        const moveNumber = Math.ceil(ply.ply / 2);
+        const motif = classifyBlunderMotif({
+          fenBefore: ply.fenBefore,
+          fenAfter: ply.fenAfter,
+          moveUci: ply.moveUci,
+          bestMoveUci: ply.bestMoveUci,
+          pvSan: ply.pvSan || [],
+          refutationPvSan: ply.refutationPvSan || [],
+          moverColor,
+          phase: ply.phase || "opening",
+        });
+
+        const famFromEdge = repEdgesForColor[0]?.familyId || null;
+        buckets.set(key, {
+          normFenBefore,
+          fenBefore: ply.fenBefore,
+          moveNumber,
+          userColor: g.userColor,
+          movesBeforeSan: g.movesSan.slice(0, Math.max(0, ply.ply - 1)),
+          playedMoveSan: ply.moveSan,
+          playedMoveUci: ply.moveUci,
+          bestMoveSan: ply.bestMoveSan || ply.bestMoveUci,
+          bestMoveUci: ply.bestMoveUci,
+          pvSan: ply.pvSan || [],
+          refutationPvSan: ply.refutationPvSan || [],
+          dropSum: dropCp,
+          maxDropCp: dropCp,
+          occurrences: 1,
+          motif,
+          openingName: repEdgesForColor[0]?.openingName || g.ecoName,
+          familyId: famFromEdge || matchedFamilyId,
+          isRepertoireDeviation,
+          expectedPrepMoves,
+          sampleGameId: g.id,
+          sampleGameUrl: g.url,
+          samplePly: ply.ply,
+          sampleTime: g.endTime,
+          gameIds: [g.id],
+          coachSummary: ply.shortSummary || ply.coachExplanation || `Better was ${ply.bestMoveSan}.`,
+        });
+      }
+    }
+  }
+
+  return [...buckets.entries()]
+    .map(([key, b]) => ({
+      key,
+      normFenBefore: b.normFenBefore,
+      fenBefore: b.fenBefore,
+      moveNumber: b.moveNumber,
+      userColor: b.userColor,
+      movesBeforeSan: b.movesBeforeSan,
+      playedMoveSan: b.playedMoveSan,
+      playedMoveUci: b.playedMoveUci,
+      bestMoveSan: b.bestMoveSan,
+      bestMoveUci: b.bestMoveUci,
+      pvSan: b.pvSan,
+      refutationPvSan: b.refutationPvSan,
+      occurrences: b.occurrences,
+      avgDropCp: Math.round(b.dropSum / b.occurrences),
+      maxDropCp: Math.round(b.maxDropCp),
+      motif: b.motif,
+      openingName: b.openingName,
+      familyId: b.familyId,
+      isRepertoireDeviation: b.isRepertoireDeviation,
+      expectedPrepMoves: b.expectedPrepMoves,
+      sampleGameId: b.sampleGameId,
+      sampleGameUrl: b.sampleGameUrl,
+      samplePly: b.samplePly,
+      gameIds: b.gameIds,
+      coachSummary: b.coachSummary,
+    }))
+    .sort((a, b) => b.occurrences * b.avgDropCp - a.occurrences * a.avgDropCp);
+}
+
+export interface PersonalMistakeInstance {
+  id: string;
+  gameId: string;
+  gameUrl: string;
+  playedAt: number;
+  ply: number;
+  moveNumber: number;
+  userColor: PlayerColor;
+  fenBefore: string;
+  fenAfter: string;
+  playedMoveSan: string;
+  playedMoveUci: string;
+  bestMoveSan: string;
+  bestMoveUci: string;
+  pvSan: string[];
+  refutationPvSan: string[];
+  cpLoss: number;
+  motif: string;
+  phase: "opening" | "middlegame" | "endgame";
+  openingName: string;
+  coachExplanation: string;
+  solvedCount: number;
+  failedCount: number;
+}
+
+export interface TacticalMotifBucket {
+  motif: string;
+  count: number;
+  sharePct: number;
+  avgCpLoss: number;
+  solvedCount: number;
+  sampleInstanceId: string;
+}
+
+export function mineTacticalMotifs(
+  games: StoredGame[],
+  storedBlunders: PersonalBlunderPuzzle[] = []
+): {
+  buckets: TacticalMotifBucket[];
+  instances: PersonalMistakeInstance[];
+  totalMistakes: number;
+  scannedGamesCount: number;
+} {
+  const storedById = new Map(storedBlunders.map((b) => [b.id, b]));
+  const instancesMap = new Map<string, PersonalMistakeInstance>();
+  let scannedGamesCount = 0;
+
+  for (const g of games) {
+    const sourcePlies = g.reviewMoves && g.reviewMoves.length > 0 ? g.reviewMoves : g.openingReviewMoves;
+    if (!sourcePlies || sourcePlies.length === 0) continue;
+    scannedGamesCount++;
+
+    for (const ply of sourcePlies) {
+      const moverColor: PlayerColor = ply.ply % 2 === 1 ? "white" : "black";
+      if (moverColor !== g.userColor) continue;
+
+      const isSerious =
+        ply.classification === "blunder" ||
+        ply.classification === "mistake" ||
+        ply.classification === "miss" ||
+        ply.cpLoss >= 140;
+      if (!isSerious) continue;
+      if (ply.cpLoss < 140) continue;
+      if (!ply.bestMoveUci || ply.bestMoveUci === ply.moveUci) continue;
+
+      const id = `${g.id}-ply-${ply.ply}`;
+      const stored = storedById.get(id);
+      const motif = classifyBlunderMotif({
+        fenBefore: ply.fenBefore,
+        fenAfter: ply.fenAfter,
+        moveUci: ply.moveUci,
+        bestMoveUci: ply.bestMoveUci,
+        pvSan: ply.pvSan || [],
+        refutationPvSan: ply.refutationPvSan || [],
+        moverColor,
+        phase: ply.phase,
+      });
+
+      instancesMap.set(id, {
+        id,
+        gameId: g.id,
+        gameUrl: g.url,
+        playedAt: g.endTime,
+        ply: ply.ply,
+        moveNumber: Math.ceil(ply.ply / 2),
+        userColor: g.userColor,
+        fenBefore: ply.fenBefore,
+        fenAfter: ply.fenAfter,
+        playedMoveSan: ply.moveSan,
+        playedMoveUci: ply.moveUci,
+        bestMoveSan: ply.bestMoveSan || ply.bestMoveUci,
+        bestMoveUci: ply.bestMoveUci,
+        pvSan: ply.pvSan || [],
+        refutationPvSan: ply.refutationPvSan || [],
+        cpLoss: Math.round(ply.cpLoss),
+        motif,
+        phase: ply.phase,
+        openingName: g.ecoName,
+        coachExplanation: ply.shortSummary || ply.coachExplanation || `Better was ${ply.bestMoveSan}.`,
+        solvedCount: stored?.solvedCount || 0,
+        failedCount: stored?.failedCount || 0,
+      });
+    }
+  }
+
+  // Fallback for any stored blunders whose parent game is outside the filtered subset? Only include if game is in games
+  const gameIds = new Set(games.map((g) => g.id));
+  for (const b of storedBlunders) {
+    if (!gameIds.has(b.gameId)) continue;
+    if (instancesMap.has(b.id)) continue;
+    const plyNum = Number(b.id.split("-ply-")[1] || "1");
+    instancesMap.set(b.id, {
+      id: b.id,
+      gameId: b.gameId,
+      gameUrl: b.gameUrl,
+      playedAt: b.playedAt,
+      ply: plyNum,
+      moveNumber: Math.ceil(plyNum / 2),
+      userColor: b.userColor,
+      fenBefore: b.fen,
+      fenAfter: "",
+      playedMoveSan: b.playedMoveSan,
+      playedMoveUci: "",
+      bestMoveSan: b.bestMoveSan,
+      bestMoveUci: b.bestMoveUci,
+      pvSan: b.pvSan || [],
+      refutationPvSan: [],
+      cpLoss: Math.round(b.cpLoss),
+      motif: classifyBlunderMotif({
+        fenBefore: b.fen,
+        bestMoveUci: b.bestMoveUci,
+        pvSan: b.pvSan || [],
+        moverColor: b.userColor,
+        phase: plyNum <= 20 ? "opening" : "middlegame",
+      }),
+      phase: plyNum <= 20 ? "opening" : "middlegame",
+      openingName: b.openingName,
+      coachExplanation: b.coachExplanation,
+      solvedCount: b.solvedCount,
+      failedCount: b.failedCount,
+    });
+  }
+
+  const instances = [...instancesMap.values()].sort((a, b) => b.cpLoss - a.cpLoss || b.playedAt - a.playedAt);
+  const totalMistakes = instances.length;
+
+  const grouped = new Map<
+    string,
+    { count: number; cpSum: number; solvedCount: number; sampleInstanceId: string; maxCp: number }
+  >();
+  for (const inst of instances) {
+    const cur = grouped.get(inst.motif);
+    if (!cur) {
+      grouped.set(inst.motif, {
+        count: 1,
+        cpSum: inst.cpLoss,
+        solvedCount: inst.solvedCount > 0 ? 1 : 0,
+        sampleInstanceId: inst.id,
+        maxCp: inst.cpLoss,
+      });
+    } else {
+      cur.count++;
+      cur.cpSum += inst.cpLoss;
+      if (inst.solvedCount > 0) cur.solvedCount++;
+      if (inst.cpLoss > cur.maxCp) {
+        cur.maxCp = inst.cpLoss;
+        cur.sampleInstanceId = inst.id;
+      }
+    }
+  }
+
+  const buckets: TacticalMotifBucket[] = [...grouped.entries()]
+    .map(([motif, s]) => ({
+      motif,
+      count: s.count,
+      sharePct: totalMistakes ? Math.round((s.count / totalMistakes) * 100) : 0,
+      avgCpLoss: Math.round(s.cpSum / s.count),
+      solvedCount: s.solvedCount,
+      sampleInstanceId: s.sampleInstanceId,
+    }))
+    .sort((a, b) => b.count - a.count || b.avgCpLoss - a.avgCpLoss);
+
+  return { buckets, instances, totalMistakes, scannedGamesCount };
+}
+
+export interface BehavioralHabitReport extends PhaseClockDiagnostics {
+  thrownWins: { game: StoredGame; maxUserEvalCp: number }[];
+  timeTroubleGames: StoredGame[];
+  timeTroubleByClass: Record<string, { losses: number; timeTrouble: number }>;
+  quickLossGames: StoredGame[];
+  tiltLossCount: number;
+  tiltGames: StoredGame[];
+  phaseMistakes: { opening: number; middlegame: number; endgame: number };
+  colorSplit: {
+    white: { games: number; wins: number; draws: number; losses: number; winRate: number };
+    black: { games: number; wins: number; draws: number; losses: number; winRate: number };
+  };
+  longGameStats: { games: number; wins: number; draws: number; losses: number; winRate: number };
+  overallWinRate: number;
+}
+
+export function analyzeBehavioralHabits(games: StoredGame[]): BehavioralHabitReport {
+  const base = analyzePhaseAndClock(games);
+  const thrownWins: { game: StoredGame; maxUserEvalCp: number }[] = [];
+  const timeTroubleGames: StoredGame[] = [];
+  const timeTroubleByClass: Record<string, { losses: number; timeTrouble: number }> = {};
+  const quickLossGames: StoredGame[] = [];
+  const phaseMistakes = { opening: 0, middlegame: 0, endgame: 0 };
+
+  let totalWins = 0;
+  let totalDraws = 0;
+  let longGames = 0;
+  let longWins = 0;
+  let longDraws = 0;
+  let longLosses = 0;
+
+  for (const g of games) {
+    if (g.result === "win") totalWins++;
+    else if (g.result === "draw") totalDraws++;
+
+    if (g.movesSan.length >= 80) {
+      longGames++;
+      if (g.result === "win") longWins++;
+      else if (g.result === "draw") longDraws++;
+      else longLosses++;
+    }
+
+    if (isThrownWin(g, 300)) {
+      thrownWins.push({ game: g, maxUserEvalCp: getGameMaxUserEvalCp(g) || 300 });
+    }
+
+    if (g.result === "loss") {
+      if (!timeTroubleByClass[g.timeClass]) {
+        timeTroubleByClass[g.timeClass] = { losses: 0, timeTrouble: 0 };
+      }
+      timeTroubleByClass[g.timeClass].losses++;
+
+      if (g.movesSan.length <= 40) {
+        quickLossGames.push(g);
+      }
+
+      const userClocks = g.clocksSec.filter((_, idx) =>
+        g.userColor === "white" ? idx % 2 === 0 : idx % 2 === 1
+      );
+      const lastClock = userClocks[userClocks.length - 1];
+      if (lastClock != null && lastClock >= 0 && lastClock < 20) {
+        timeTroubleGames.push(g);
+        timeTroubleByClass[g.timeClass].timeTrouble++;
+      }
+    }
+
+    const sourcePlies = g.reviewMoves && g.reviewMoves.length > 0 ? g.reviewMoves : g.openingReviewMoves;
+    if (sourcePlies && sourcePlies.length > 0) {
+      for (const ply of sourcePlies) {
+        const moverColor: PlayerColor = ply.ply % 2 === 1 ? "white" : "black";
+        if (
+          moverColor === g.userColor &&
+          (ply.classification === "blunder" || ply.classification === "mistake" || ply.classification === "miss")
+        ) {
+          if (ply.ply <= 20) phaseMistakes.opening++;
+          else if (ply.phase === "endgame") phaseMistakes.endgame++;
+          else phaseMistakes.middlegame++;
+        }
+      }
+    }
+  }
+
+  // Tilt streak detection: loss ending within 6 minutes (360s) of a prior loss
+  const chronological = [...games].sort((a, b) => a.endTime - b.endTime);
+  const tiltGames: StoredGame[] = [];
+  for (let i = 1; i < chronological.length; i++) {
+    const prev = chronological[i - 1];
+    const cur = chronological[i];
+    if (prev.result === "loss" && cur.result === "loss" && cur.endTime - prev.endTime <= 360) {
+      tiltGames.push(cur);
+    }
+  }
+
+  thrownWins.sort((a, b) => b.maxUserEvalCp - a.maxUserEvalCp);
+  quickLossGames.sort((a, b) => b.endTime - a.endTime);
+  timeTroubleGames.sort((a, b) => b.endTime - a.endTime);
+  tiltGames.sort((a, b) => b.endTime - a.endTime);
+
+  const overallWinRate = games.length
+    ? Math.round(((totalWins + totalDraws * 0.5) / games.length) * 100)
+    : 0;
+  const longGameWinRate = longGames
+    ? Math.round(((longWins + longDraws * 0.5) / longGames) * 100)
+    : 0;
+
+  return {
+    ...base,
+    thrownWins,
+    timeTroubleGames,
+    timeTroubleByClass,
+    quickLossGames,
+    tiltLossCount: tiltGames.length,
+    tiltGames,
+    phaseMistakes,
+    colorSplit: base.winsByColor,
+    longGameStats: {
+      games: longGames,
+      wins: longWins,
+      draws: longDraws,
+      losses: longLosses,
+      winRate: longGameWinRate,
+    },
+    overallWinRate,
+  };
+}
+
+export interface ScoutingInsightItem {
+  id: string;
+  title: string;
+  metric: string;
+  detail: string;
+  href: string;
+  cta: string;
+}
+
+export interface ScoutingReportData {
+  totalGames: number;
+  scannedGamesCount: number;
+  openingScannedCount: number;
+  overallWinRate: number;
+  strengths: ScoutingInsightItem[];
+  weaknesses: ScoutingInsightItem[];
+  topMotifs: TacticalMotifBucket[];
+  topOpeningDrops: OpeningEvalDropLeak[];
+  totalOpeningDropsCount: number;
+  habits: BehavioralHabitReport;
+  weeklyPriorities: ScoutingInsightItem[];
+}
+
+export function buildScoutingReport(
+  games: StoredGame[],
+  families: PatternFamily[],
+  openings: OpeningSummary[],
+  repertoireNodes: Map<string, RepertoireNode>,
+  storedBlunders: PersonalBlunderPuzzle[] = []
+): ScoutingReportData {
+  const habits = analyzeBehavioralHabits(games);
+  const openingDrops = detectOpeningEvalDrops(games, repertoireNodes, {
+    maxMove: 10,
+    minDropCp: 150,
+    families,
+    openings,
+  });
+  const motifData = mineTacticalMotifs(games, storedBlunders);
+  const freqs = computeOpeningFrequencies(games, families, openings);
+  const leaks = detectOpeningLeaks(games, 3);
+
+  const openingScannedCount = games.filter(
+    (g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0
+  ).length;
+
+  const strengths: ScoutingInsightItem[] = [];
+  const weaknesses: ScoutingInsightItem[] = [];
+
+  // Best-performing opening (min 3 games)
+  const bestOpenings = freqs.userMostPlayed
+    .filter((o) => o.games >= 3 && o.winRate >= 52)
+    .sort((a, b) => b.winRate - a.winRate || b.games - a.games);
+  if (bestOpenings[0]) {
+    const o = bestOpenings[0];
+    strengths.push({
+      id: "best-opening",
+      title: o.ecoName,
+      metric: `${o.winRate}% win`,
+      detail: `${o.games} games as ${o.userColor === "white" ? "White" : "Black"} (${o.wins}W-${o.draws}D-${o.losses}L)`,
+      href: `/openings?color=${o.userColor}`,
+      cta: "View in Lab →",
+    });
+  }
+
+  // Strongest color
+  const w = habits.colorSplit.white;
+  const b = habits.colorSplit.black;
+  if (w.games >= 3 && b.games >= 3) {
+    if (w.winRate >= b.winRate) {
+      strengths.push({
+        id: "strong-color",
+        title: "Stronger with White pieces",
+        metric: `${w.winRate}% vs ${b.winRate}%`,
+        detail: `Scoring ${w.winRate - b.winRate}% higher with White across ${w.games} games.`,
+        href: "/openings?color=white",
+        cta: "White lines →",
+      });
+    } else {
+      strengths.push({
+        id: "strong-color",
+        title: "Stronger with Black pieces",
+        metric: `${b.winRate}% vs ${w.winRate}%`,
+        detail: `Scoring ${b.winRate - w.winRate}% higher with Black across ${b.games} games.`,
+        href: "/openings?color=black",
+        cta: "Black lines →",
+      });
+    }
+  }
+
+  // Endgame / long game strength
+  if (habits.longGameStats.games >= 3 && habits.longGameStats.winRate >= 50) {
+    strengths.push({
+      id: "long-games",
+      title: "Converts long games (40+ moves)",
+      metric: `${habits.longGameStats.winRate}% score`,
+      detail: `${habits.longGameStats.wins}W-${habits.longGameStats.draws}D-${habits.longGameStats.losses}L in deep middlegames and endgames.`,
+      href: "/mistakes?view=habits",
+      cta: "Phase profile →",
+    });
+  } else if (habits.timeTroubleGames.length === 0 && games.length >= 5) {
+    strengths.push({
+      id: "clock-control",
+      title: "Clean clock discipline",
+      metric: "0 time losses",
+      detail: "No losses recorded with under 20 seconds left on the clock.",
+      href: "/mistakes?view=habits",
+      cta: "Habits →",
+    });
+  }
+
+  // Best time control
+  const bestTc = Object.entries(habits.byTimeClass)
+    .filter(([, s]) => s.games >= 3 && s.winRate >= 50)
+    .sort(([, a], [, b]) => b.winRate - a.winRate || b.games - a.games)[0];
+  if (bestTc && strengths.length < 4) {
+    strengths.push({
+      id: "best-tc",
+      title: `Top format: ${bestTc[0][0].toUpperCase()}${bestTc[0].slice(1)}`,
+      metric: `${bestTc[1].winRate}% score`,
+      detail: `${bestTc[1].games} games (${bestTc[1].wins}W-${bestTc[1].draws}D-${bestTc[1].losses}L).`,
+      href: "/mistakes?view=habits",
+      cta: "See habits →",
+    });
+  }
+
+  // Weaknesses (prioritize -1.5+ opening leaks and tactical motifs)
+  if (openingDrops.length > 0) {
+    const topDrop = openingDrops[0];
+    const encodedMoves = encodeURIComponent(topDrop.movesBeforeSan.join(","));
+    weaknesses.push({
+      id: "top-opening-drop",
+      title: `Move ${topDrop.moveNumber} leak in ${topDrop.openingName}`,
+      metric: `-${(topDrop.avgDropCp / 100).toFixed(1)} eval`,
+      detail: `Played ${topDrop.playedMoveSan} (${topDrop.occurrences}×) instead of ${topDrop.bestMoveSan}.`,
+      href: `/openings?color=${topDrop.userColor}&fen=${encodeURIComponent(topDrop.fenBefore)}&moves=${encodedMoves}`,
+      cta: "Fix in Lab →",
+    });
+  } else if (leaks[0]) {
+    weaknesses.push({
+      id: "top-winrate-leak",
+      title: `${leaks[0].ecoName}`,
+      metric: `${leaks[0].winRate}% win`,
+      detail: `${leaks[0].games} games as ${leaks[0].userColor} (${leaks[0].wins}W-${leaks[0].draws}D-${leaks[0].losses}L).`,
+      href: `/openings?color=${leaks[0].userColor}`,
+      cta: "Inspect line →",
+    });
+  }
+
+  if (motifData.buckets[0]) {
+    const topMotif = motifData.buckets[0];
+    weaknesses.push({
+      id: "top-motif",
+      title: topMotif.motif,
+      metric: `${topMotif.count} mistakes`,
+      detail: `${topMotif.sharePct}% of scanned blunders · avg -${(topMotif.avgCpLoss / 100).toFixed(1)} drop.`,
+      href: `/mistakes?motif=${encodeURIComponent(topMotif.motif)}`,
+      cta: "Drill motif →",
+    });
+  }
+
+  if (w.games >= 3 && b.games >= 3 && Math.abs(w.winRate - b.winRate) >= 8) {
+    const weakColor = w.winRate < b.winRate ? "white" : "black";
+    const weakStat = weakColor === "white" ? w : b;
+    const diff = Math.abs(w.winRate - b.winRate);
+    weaknesses.push({
+      id: "color-gap",
+      title: `${weakColor === "white" ? "White" : "Black"} repertoire lags by ${diff}%`,
+      metric: `${weakStat.winRate}% win`,
+      detail: `Review early deviations as ${weakColor} across ${weakStat.games} games.`,
+      href: `/openings?color=${weakColor}`,
+      cta: "Open Lab →",
+    });
+  }
+
+  if (habits.thrownWins.length > 0 && weaknesses.length < 4) {
+    weaknesses.push({
+      id: "thrown-wins",
+      title: "Thrown winning positions",
+      metric: `${habits.thrownWins.length} games`,
+      detail: "Reached +3.0 or better before losing the game.",
+      href: "/mistakes?view=habits",
+      cta: "Review habits →",
+    });
+  } else if (habits.timeTroubleGames.length > 0 && weaknesses.length < 4) {
+    weaknesses.push({
+      id: "time-trouble",
+      title: "Time-trouble losses (< 20s)",
+      metric: `${habits.timeTroubleGames.length} losses`,
+      detail: "Faster recall on moves 1–10 will save clock pressure.",
+      href: "/mistakes?view=habits",
+      cta: "Review habits →",
+    });
+  } else if (habits.quickLossGames.length > 0 && weaknesses.length < 4) {
+    weaknesses.push({
+      id: "quick-losses",
+      title: "Quick losses (≤ 20 moves)",
+      metric: `${habits.quickLossGames.length} games`,
+      detail: "Early tactical slips or opening traps decided these quickly.",
+      href: "/mistakes?view=habits",
+      cta: "Review habits →",
+    });
+  }
+
+  const weeklyPriorities = weaknesses.slice(0, 3);
+
+  return {
+    totalGames: games.length,
+    scannedGamesCount: motifData.scannedGamesCount,
+    openingScannedCount,
+    overallWinRate: habits.overallWinRate,
+    strengths: strengths.slice(0, 4),
+    weaknesses: weaknesses.slice(0, 4),
+    topMotifs: motifData.buckets.slice(0, 5),
+    topOpeningDrops: openingDrops.slice(0, 5),
+    totalOpeningDropsCount: openingDrops.length,
+    habits,
+    weeklyPriorities,
+  };
 }

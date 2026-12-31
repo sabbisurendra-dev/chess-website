@@ -35,36 +35,350 @@ const PIECE_NAMES: Record<string, string> = {
 const PIECE_VALS: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 0 };
 const CENTER_SQUARES: Square[] = ["d4", "e4", "d5", "e5"];
 
-export function inferTacticalMotif(params: {
-  fenBefore: string;
-  bestMoveUci: string;
-  pvSan: string[];
-  phase: "opening" | "middlegame" | "endgame";
-}): string {
-  const { fenBefore, bestMoveUci, pvSan, phase } = params;
-  if (phase === "endgame") return "Endgame Technique";
+function squareToCoords(sq: string): [number, number] {
+  return [sq.charCodeAt(0) - 97, Number(sq[1]) - 1];
+}
+
+function coordsToSquare(file: number, rank: number): Square | null {
+  if (file < 0 || file > 7 || rank < 0 || rank > 7) return null;
+  return `${String.fromCharCode(97 + file)}${rank + 1}` as Square;
+}
+
+function isSquareAttackingDoubleTarget(chessAfterMove: Chess, attackerSq: Square, targetColor: "w" | "b"): boolean {
   try {
-    const c = new Chess(fenBefore);
-    const mv = c.move({
-      from: bestMoveUci.slice(0, 2),
-      to: bestMoveUci.slice(2, 4),
-      promotion: bestMoveUci.length > 4 ? bestMoveUci[4] : undefined,
-    });
-    if (!mv) return "Tactical Shot";
-    if (c.isCheckmate() || pvSan.some((s) => s.includes("#"))) return "Checkmate Pattern";
-    if (mv.piece === "n" && mv.san.includes("+")) return "Knight Fork / Check";
-    if (mv.captured && mv.piece !== "p") {
-      return "Winning Material";
+    const piece = chessAfterMove.get(attackerSq);
+    if (!piece) return false;
+    const moves = chessAfterMove.moves({ verbose: true, square: attackerSq });
+    let valuableTargets = 0;
+
+    for (const m of moves) {
+      if (m.captured) {
+        const capVal = PIECE_VALS[m.captured] || 0;
+        if (capVal >= 3) {
+          valuableTargets++;
+        }
+      }
     }
-    if (mv.san.includes("+")) return "Checking Attack";
-    if (mv.piece === "p" && (mv.to[1] === "7" || mv.to[1] === "2" || mv.to[1] === "8" || mv.to[1] === "1")) {
-      return "Pawn Promotion Threat";
+
+    // Also inspect if the piece gives check from attackerSq (counts as attacking king)
+    const kingSquare = (() => {
+      const board = chessAfterMove.board();
+      for (let r = 0; r < 8; r++) {
+        for (let f = 0; f < 8; f++) {
+          const p = board[r][f];
+          if (p && p.type === "k" && p.color === targetColor) {
+            return coordsToSquare(f, 7 - r);
+          }
+        }
+      }
+      return null;
+    })();
+
+    if (kingSquare) {
+      const attackers = chessAfterMove.attackers(kingSquare, piece.color);
+      if (attackers.includes(attackerSq)) {
+        valuableTargets++;
+      }
     }
-    if (pvSan.length >= 3) return "Calculation / Combination";
+
+    // Knights/pawns/bishops/rooks/queens attacking enemy undefended pieces via ray/step
+    if (valuableTargets < 2) {
+      const board = chessAfterMove.board();
+      const [af, ar] = squareToCoords(attackerSq);
+      let seen = 0;
+      for (let r = 0; r < 8; r++) {
+        for (let f = 0; f < 8; f++) {
+          const p = board[r][f];
+          if (!p || p.color !== targetColor) continue;
+          const val = p.type === "k" ? 10 : PIECE_VALS[p.type] || 0;
+          if (val < 3) continue;
+          const tf = f;
+          const tr = 7 - r;
+          const sq = coordsToSquare(tf, tr);
+          if (!sq) continue;
+          if (chessAfterMove.attackers(sq, piece.color).includes(attackerSq)) {
+            if (p.type === "k" || !chessAfterMove.isAttacked(sq, targetColor) || val > (PIECE_VALS[piece.type] || 0)) {
+              seen++;
+            } else if (Math.abs(af - tf) <= 2 && Math.abs(ar - tr) <= 2 && piece.type === "n") {
+              seen++;
+            }
+          }
+        }
+      }
+      if (seen >= 2) return true;
+    }
+
+    return valuableTargets >= 2;
+  } catch {
+    return false;
+  }
+}
+
+function detectPinOrSkewerFromMove(chessBefore: Chess, moveUciOrSan: string): boolean {
+  try {
+    const sim = new Chess(chessBefore.fen());
+    const mv =
+      /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(moveUciOrSan)
+        ? sim.move(uciToMoveObj(moveUciOrSan))
+        : sim.move(moveUciOrSan);
+    if (!mv) return false;
+    if (mv.piece !== "b" && mv.piece !== "r" && mv.piece !== "q") return false;
+
+    const targetColor = mv.color === "w" ? "b" : "w";
+    const [sf, sr] = squareToCoords(mv.to);
+    const dirs: [number, number][] = [];
+    if (mv.piece === "b" || mv.piece === "q") dirs.push([1, 1], [1, -1], [-1, 1], [-1, -1]);
+    if (mv.piece === "r" || mv.piece === "q") dirs.push([1, 0], [-1, 0], [0, 1], [0, -1]);
+
+    for (const [df, dr] of dirs) {
+      const hitVals: number[] = [];
+      for (let step = 1; step < 8; step++) {
+        const sq = coordsToSquare(sf + df * step, sr + dr * step);
+        if (!sq) break;
+        const p = sim.get(sq);
+        if (!p) continue;
+        if (p.color !== targetColor) break;
+        hitVals.push(p.type === "k" ? 100 : PIECE_VALS[p.type] || 0);
+        if (hitVals.length === 2) {
+          // Pin (first < second, esp king/queen behind) or Skewer (first >= second, both valuable)
+          if (hitVals[0] >= 3 && hitVals[1] >= 3 && (hitVals[1] >= 9 || hitVals[0] >= 5)) {
+            return true;
+          }
+          break;
+        }
+      }
+    }
   } catch {
     // ignore
   }
-  return "Tactical Opportunity";
+  return false;
+}
+
+function detectDiscoveredAttack(chessBefore: Chess, moveUciOrSan: string): boolean {
+  try {
+    const sim = new Chess(chessBefore.fen());
+    const mv =
+      /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(moveUciOrSan)
+        ? sim.move(uciToMoveObj(moveUciOrSan))
+        : sim.move(moveUciOrSan);
+    if (!mv) return false;
+    const moverColor = mv.color;
+    const targetColor = moverColor === "w" ? "b" : "w";
+
+    // If moving this piece opened check from a different friendly piece
+    if (sim.inCheck()) {
+      const board = sim.board();
+      for (let r = 0; r < 8; r++) {
+        for (let f = 0; f < 8; f++) {
+          const p = board[r][f];
+          if (p && p.type === "k" && p.color === targetColor) {
+            const kingSq = coordsToSquare(f, 7 - r);
+            if (kingSq) {
+              const attackers = sim.attackers(kingSq, moverColor);
+              if (attackers.some((sq) => sq !== mv.to)) return true;
+            }
+          }
+        }
+      }
+    }
+
+    // Check if any ray from mv.from connects a friendly slider behind to a valuable target ahead
+    const [mf, mr] = squareToCoords(mv.from);
+    const rays: [number, number][] = [
+      [1, 0],
+      [0, 1],
+      [1, 1],
+      [1, -1],
+    ];
+    for (const [df, dr] of rays) {
+      let friendlySlider: string | null = null;
+      let enemyVal = 0;
+      for (const dir of [-1, 1]) {
+        for (let step = 1; step < 8; step++) {
+          const sq = coordsToSquare(mf + df * dir * step, mr + dr * dir * step);
+          if (!sq) break;
+          const p = sim.get(sq);
+          if (!p) continue;
+          if (p.color === moverColor) {
+            const isDiag = df !== 0 && dr !== 0;
+            const slides =
+              p.type === "q" || (isDiag ? p.type === "b" : p.type === "r");
+            if (slides) friendlySlider = p.type;
+          } else {
+            const val = p.type === "k" ? 100 : PIECE_VALS[p.type] || 0;
+            if (val >= 5) enemyVal = val;
+          }
+          break;
+        }
+      }
+      if (friendlySlider && enemyVal >= 5) return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+function isBackRankOrMateThreat(chess: Chess, pvSan: string[], refutationPvSan: string[]): boolean {
+  if (pvSan.some((s) => s.includes("#")) || refutationPvSan.some((s) => s.includes("#"))) {
+    return true;
+  }
+  try {
+    const firstRef = refutationPvSan[0] || "";
+    if (!firstRef.includes("+")) return false;
+    const sim = new Chess(chess.fen());
+    const mv = sim.move(firstRef);
+    if (!mv) return false;
+    const kingColor = sim.turn();
+    const backRank = kingColor === "w" ? "1" : "8";
+    if ((mv.piece === "r" || mv.piece === "q") && mv.to[1] === backRank) {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function classifyBlunderMotif(params: {
+  fenBefore: string;
+  fenAfter?: string;
+  moveUci?: string;
+  bestMoveUci: string;
+  pvSan: string[];
+  refutationPvSan?: string[];
+  moverColor?: "white" | "black";
+  phase: "opening" | "middlegame" | "endgame";
+}): string {
+  const {
+    fenBefore,
+    fenAfter,
+    bestMoveUci,
+    pvSan,
+    refutationPvSan = [],
+    moverColor,
+    phase,
+  } = params;
+
+  try {
+    const before = new Chess(fenBefore);
+    const actualMover: "white" | "black" = moverColor || (before.turn() === "w" ? "white" : "black");
+    const after = fenAfter ? new Chess(fenAfter) : null;
+
+    // 1. Back-Rank / Mate Threat
+    if (pvSan.some((s) => s.includes("#")) || refutationPvSan.some((s) => s.includes("#"))) {
+      return "Back-Rank / Mate Threat";
+    }
+    if (after && isBackRankOrMateThreat(after, pvSan, refutationPvSan)) {
+      return "Back-Rank / Mate Threat";
+    }
+
+    // 2. Hanging Piece (undefended or net-loss immediate capture in fenAfter)
+    if (after) {
+      const oppRefFirst = refutationPvSan[0];
+      const movedColorChar = actualMover === "white" ? "w" : "b";
+      if (oppRefFirst) {
+        try {
+          const refSim = new Chess(after.fen());
+          const refMv = refSim.move(oppRefFirst);
+          if (refMv?.captured) {
+            const capVal = PIECE_VALS[refMv.captured] || 0;
+            const attVal = PIECE_VALS[refMv.piece] || 0;
+            const defended = after.isAttacked(refMv.to as Square, movedColorChar);
+            if (capVal >= 3 && (!defended || capVal > attVal)) {
+              return "Hanging Piece";
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const { hangingSquares } = detectHangingOrFork(after, actualMover);
+      if (hangingSquares.length > 0 && (!oppRefFirst || !oppRefFirst.includes("+"))) {
+        return "Hanging Piece";
+      }
+    }
+
+    // 3. Missed Fork / Double Attack
+    if (bestMoveUci && bestMoveUci.length >= 4) {
+      const simBest = new Chess(fenBefore);
+      const bmv = simBest.move(uciToMoveObj(bestMoveUci));
+      if (bmv) {
+        const oppChar = bmv.color === "w" ? "b" : "w";
+        if (isSquareAttackingDoubleTarget(simBest, bmv.to as Square, oppChar)) {
+          return "Missed Fork / Double Attack";
+        }
+      }
+    }
+    if (after && refutationPvSan[0]) {
+      try {
+        const simRef = new Chess(after.fen());
+        const rmv = simRef.move(refutationPvSan[0]);
+        if (rmv) {
+          const userChar = actualMover === "white" ? "w" : "b";
+          if (isSquareAttackingDoubleTarget(simRef, rmv.to as Square, userChar)) {
+            return "Missed Fork / Double Attack";
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    // 4. Pin / Skewer
+    if (bestMoveUci && bestMoveUci.length >= 4 && detectPinOrSkewerFromMove(before, bestMoveUci)) {
+      return "Pin / Skewer";
+    }
+    if (after && refutationPvSan[0] && detectPinOrSkewerFromMove(after, refutationPvSan[0])) {
+      return "Pin / Skewer";
+    }
+
+    // 5. Discovered Attack
+    if (bestMoveUci && bestMoveUci.length >= 4 && detectDiscoveredAttack(before, bestMoveUci)) {
+      return "Discovered Attack";
+    }
+    if (after && refutationPvSan[0] && detectDiscoveredAttack(after, refutationPvSan[0])) {
+      return "Discovered Attack";
+    }
+
+    // 6. King Safety / Exposed King
+    if (after && refutationPvSan[0]?.includes("+")) {
+      return "King Safety / Exposed King";
+    }
+
+    // 7. Missed Tactical Win (material win >= 2 pawns)
+    if (bestMoveUci && bestMoveUci.length >= 4) {
+      const matGain = compareLineMaterial(fenBefore, pvSan, actualMover);
+      if (matGain >= 2) {
+        return "Missed Tactical Win";
+      }
+      const simBest = new Chess(fenBefore);
+      const bmv = simBest.move(uciToMoveObj(bestMoveUci));
+      if (bmv?.captured && (PIECE_VALS[bmv.captured] || 0) >= 3) {
+        return "Missed Tactical Win";
+      }
+    }
+
+    // 8. Endgame Technique
+    if (phase === "endgame") return "Endgame Technique";
+  } catch {
+    if (phase === "endgame") return "Endgame Technique";
+  }
+
+  return "Calculation / Positional Slip";
+}
+
+export function inferTacticalMotif(params: {
+  fenBefore: string;
+  fenAfter?: string;
+  moveUci?: string;
+  bestMoveUci: string;
+  pvSan: string[];
+  refutationPvSan?: string[];
+  moverColor?: "white" | "black";
+  phase: "opening" | "middlegame" | "endgame";
+}): string {
+  return classifyBlunderMotif(params);
 }
 
 function detectHangingOrFork(chessAfter: Chess, colorJustMoved: "white" | "black"): {

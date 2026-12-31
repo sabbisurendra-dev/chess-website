@@ -130,7 +130,7 @@ export async function ensureSeeded(): Promise<void> {
         id: "singleton",
         chessComUsername: "ssaabbbbii",
         theme: "dark",
-        boardTheme: "brown",
+        boardTheme: "green",
         syncedMonths: [],
         totalArchivesAvailable: 0,
         completedCourseIds: [],
