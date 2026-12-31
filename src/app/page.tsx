@@ -34,6 +34,7 @@ function ScoutingReportContent() {
   const [blunders, setBlunders] = useState<PersonalBlunderPuzzle[]>([]);
   const [loading, setLoading] = useState(true);
   const [timeframe, setTimeframe] = useState<"all" | "90d" | "30d">("all");
+  const [formatFilter, setFormatFilter] = useState<string>("all");
 
   const loadLocal = useCallback(async (explicitUser?: string) => {
     await ensureSeeded();
@@ -83,12 +84,43 @@ function ScoutingReportContent() {
     });
   }, [username, setContextState]);
 
+  const formatOptions = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const g of games) {
+      if (g.timeClass === "rapid" || g.timeClass === "blitz" || g.timeClass === "bullet" || g.timeClass === "daily") {
+        counts[g.timeClass] = (counts[g.timeClass] || 0) + 1;
+      }
+    }
+    const labels: Record<string, string> = {
+      rapid: "Rapid",
+      blitz: "Blitz",
+      bullet: "Bullet",
+      daily: "Classical",
+    };
+    const sorted = Object.entries(counts)
+      .sort(([, a], [, b]) => b - a)
+      .slice(0, 2)
+      .map(([id]) => ({ id, label: labels[id] || id }));
+
+    if (sorted.length === 0) {
+      return [
+        { id: "all", label: "All" },
+        { id: "rapid", label: "Rapid" },
+        { id: "blitz", label: "Blitz" },
+      ];
+    }
+    return [{ id: "all", label: "All" }, ...sorted];
+  }, [games]);
+
   const filteredGames = useMemo(() => {
-    if (timeframe === "all") return games;
     const nowSec = Math.floor(Date.now() / 1000);
     const windowSec = timeframe === "30d" ? 30 * 86400 : 90 * 86400;
-    return games.filter((g) => nowSec - g.endTime <= windowSec);
-  }, [games, timeframe]);
+    return games.filter((g) => {
+      if (timeframe !== "all" && nowSec - g.endTime > windowSec) return false;
+      if (formatFilter !== "all" && g.timeClass !== formatFilter) return false;
+      return true;
+    });
+  }, [games, timeframe, formatFilter]);
 
   const report = useMemo(
     () => buildScoutingReport(filteredGames, families, openings, nodesMap, blunders),
@@ -106,7 +138,7 @@ function ScoutingReportContent() {
   }, [games]);
 
   const openSyncModal = () => {
-    window.dispatchEvent(new CustomEvent("chess-scout-open-sync"));
+    window.dispatchEvent(new CustomEvent("chess-analyzer-open-sync"));
   };
 
   const maxMotifCount = report.topMotifs[0]?.count || 1;
@@ -128,6 +160,28 @@ function ScoutingReportContent() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Frequency-sorted Format Filters: All + Top 2 Played Formats */}
+          <div
+            className="inline-flex rounded-lg border p-0.5 text-xs"
+            style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            aria-label="Filter by game format"
+          >
+            {formatOptions.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setFormatFilter(opt.id)}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                  formatFilter === opt.id
+                    ? "bg-white/[0.08] text-[var(--text)]"
+                    : "opacity-65 hover:opacity-100"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <div
             className="inline-flex rounded-lg border p-0.5 text-xs"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}

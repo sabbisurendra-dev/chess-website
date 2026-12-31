@@ -16,9 +16,9 @@ const mono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Chess Scout — Personal Analytics & Opening Prep",
+  title: "Chess Analyzer — Personal Analytics & Opening Prep",
   description:
-    "Calm macro analytics companion for chess players: strengths and weaknesses across all games, tactical mistake patterns, and move 1–10 opening prep.",
+    "Calm macro analytics companion for chess players: strengths and weaknesses across all games, tactical mistake patterns, daily blunder practice, and move 1–10 opening prep.",
 };
 
 export default function RootLayout({

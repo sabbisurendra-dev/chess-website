@@ -127,10 +127,10 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
     loadAppearance();
 
     const onOpenSync = () => setSyncModalOpen(true);
-    window.addEventListener("chess-scout-open-sync", onOpenSync);
+    window.addEventListener("chess-analyzer-open-sync", onOpenSync);
     return () => {
       mounted = false;
-      window.removeEventListener("chess-scout-open-sync", onOpenSync);
+      window.removeEventListener("chess-analyzer-open-sync", onOpenSync);
     };
   }, [pathname]);
 
@@ -169,7 +169,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               ♞
             </div>
             <div>
-              <div className="text-sm font-semibold tracking-tight leading-none">Chess Scout</div>
+              <div className="text-sm font-semibold tracking-tight leading-none">Chess Analyzer</div>
               <div className="text-[11px] mt-1 leading-none" style={{ color: "var(--muted)" }}>
                 Analytics · Prep
               </div>
@@ -344,7 +344,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           <span className="w-7 h-7 rounded-md bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
             ♞
           </span>
-          <span>Chess Scout</span>
+          <span>Chess Analyzer</span>
         </Link>
         <div className="flex items-center gap-2">
           <button

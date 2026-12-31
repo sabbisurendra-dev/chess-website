@@ -13,6 +13,7 @@ import {
 export interface ScanState {
   kind: "full" | "openings";
   scope: "all" | "3m";
+  phaseLabel?: "Moves 1–10" | "Full Games";
   done: number;
   total: number;
   currentLabel?: string;
@@ -110,58 +111,84 @@ export function SyncAndScanProvider({ children }: { children: React.ReactNode })
       const nodesMap = new Map(nodes.map((n) => [n.normFen, n]));
       const cutoffSec = Math.floor(Date.now() / 1000) - 90 * 86400;
 
-      const targets = allGames.filter((g) => {
-        if (opts.scope === "3m" && g.endTime < cutoffSec) return false;
-        if (opts.kind === "openings") {
-          return !g.analyzed && !g.openingScanned && !(g.openingReviewMoves?.length);
-        }
-        return !g.analyzed;
-      });
+      const openingTargets =
+        opts.kind === "openings" || opts.kind === "full"
+          ? allGames.filter((g) => {
+              if (opts.scope === "3m" && g.endTime < cutoffSec) return false;
+              return !g.analyzed && !g.openingScanned && !(g.openingReviewMoves?.length);
+            })
+          : [];
 
-      if (targets.length === 0) return;
+      const fullTargets =
+        opts.kind === "full"
+          ? allGames.filter((g) => {
+              if (opts.scope === "3m" && g.endTime < cutoffSec) return false;
+              return !g.analyzed;
+            })
+          : [];
+
+      if (openingTargets.length === 0 && fullTargets.length === 0) return;
 
       const ctrl = new AbortController();
       scanAbortRef.current = ctrl;
-      setScanState({
-        kind: opts.kind,
-        scope: opts.scope,
-        done: 0,
-        total: targets.length,
-        currentLabel: `vs ${targets[0].opponentName}`,
-      });
 
       try {
-        for (let i = 0; i < targets.length; i++) {
-          if (ctrl.signal.aborted) break;
-          const g = targets[i];
-          setScanState({
-            kind: opts.kind,
-            scope: opts.scope,
-            done: i,
-            total: targets.length,
-            currentLabel: `vs ${g.opponentName}`,
-          });
+        // Phase 1: Lightning-fast Moves 1–10 pass (depth 8) so Opening Lab & Opening Drops populate immediately
+        if (openingTargets.length > 0) {
+          for (let i = 0; i < openingTargets.length; i++) {
+            if (ctrl.signal.aborted) break;
+            const g = openingTargets[i];
+            setScanState({
+              kind: "openings",
+              scope: opts.scope,
+              phaseLabel: "Moves 1–10",
+              done: i,
+              total: openingTargets.length,
+              currentLabel: `vs ${g.opponentName}`,
+            });
 
-          try {
-            if (opts.kind === "openings") {
+            try {
               const res = await scanOpeningMovesWithStockfish(g, nodesMap, {
                 maxPlies: 20,
-                depth: 9,
+                depth: 8,
                 concurrency: 4,
                 reusePool: true,
                 signal: ctrl.signal,
               });
               if (ctrl.signal.aborted) break;
-              const updated: StoredGame = {
+              await db.games.put({
                 ...g,
                 openingScanned: true,
                 openingReviewMoves: res.openingReviewMoves,
-              };
-              await db.games.put(updated);
+              });
               if (res.extractedOpeningBlunders.length > 0) {
                 await db.personalBlunders.bulkPut(res.extractedOpeningBlunders);
               }
-            } else {
+              setDataVersion((v) => v + 1);
+              window.dispatchEvent(
+                new CustomEvent("chess-os-games-updated", { detail: { username: u } })
+              );
+            } catch {
+              if (ctrl.signal.aborted) break;
+            }
+          }
+        }
+
+        // Phase 2: Full-game macro pass (depth 9) so Mistake Patterns & Daily Practice fill automatically
+        if (opts.kind === "full" && fullTargets.length > 0 && !ctrl.signal.aborted) {
+          for (let i = 0; i < fullTargets.length; i++) {
+            if (ctrl.signal.aborted) break;
+            const g = fullTargets[i];
+            setScanState({
+              kind: "full",
+              scope: opts.scope,
+              phaseLabel: "Full Games",
+              done: i,
+              total: fullTargets.length,
+              currentLabel: `vs ${g.opponentName}`,
+            });
+
+            try {
               const res = await analyzeGameWithStockfish(g, nodesMap, {
                 depth: 9,
                 multiPv: 1,
@@ -189,14 +216,13 @@ export function SyncAndScanProvider({ children }: { children: React.ReactNode })
               if (res.extractedBlunders.length > 0) {
                 await db.personalBlunders.bulkPut(res.extractedBlunders);
               }
+              setDataVersion((v) => v + 1);
+              window.dispatchEvent(
+                new CustomEvent("chess-os-games-updated", { detail: { username: u } })
+              );
+            } catch {
+              if (ctrl.signal.aborted) break;
             }
-
-            setDataVersion((v) => v + 1);
-            window.dispatchEvent(
-              new CustomEvent("chess-os-games-updated", { detail: { username: u } })
-            );
-          } catch {
-            if (ctrl.signal.aborted) break;
           }
         }
       } finally {

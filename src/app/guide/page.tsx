@@ -42,9 +42,9 @@ export default function GuidePage() {
       {/* Header */}
       <div className="space-y-2">
         <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-          <HelpCircle className="w-3.5 h-3.5" /> Chess Scout Guide
+          <HelpCircle className="w-3.5 h-3.5" /> Chess Analyzer Guide
         </div>
-        <h1 className="text-2xl font-semibold tracking-tight">How to Use Chess Scout</h1>
+        <h1 className="text-2xl font-semibold tracking-tight">How to Use Chess Analyzer</h1>
         <p className="text-sm leading-relaxed" style={{ color: "var(--muted)" }}>
           A calm macro analytics companion to Chess.com Diamond — focus on strengths vs. weaknesses across all games, move 1–10 opening leaks (-1.5+ eval drops), and recurring tactical motifs. Games Archive, Drills, Tactics, Endgames, Courses, and Study Notes remain accessible anytime under Games and More.
         </p>

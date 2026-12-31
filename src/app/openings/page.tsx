@@ -31,7 +31,7 @@ import type {
 } from "@/types/chess";
 import { db, ensureSeeded, saveNodeCustomAnnotations, saveQuickPrepLine } from "@/lib/storage/db";
 import { normalizeFen, START_FEN } from "@/lib/chess/fen";
-import { exportRepertoireToPgn } from "@/lib/chess/openingGraph";
+import { diffGameWithRepertoire, exportRepertoireToPgn } from "@/lib/chess/openingGraph";
 import {
   buildPersonalTreeAtFen,
   computeOpeningFrequencies,
@@ -247,6 +247,35 @@ function OpeningLabContent() {
   const openingScannedCount = useMemo(
     () => games.filter((g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0).length,
     [games]
+  );
+
+  // Active-color Opening Health metrics (works instantaneously even during background auto-scan!)
+  const colorHealth = useMemo(() => {
+    const colorGames = games.filter((g) => g.userColor === activeColor);
+    const total = colorGames.length;
+    const wins = colorGames.filter((g) => g.result === "win").length;
+    const draws = colorGames.filter((g) => g.result === "draw").length;
+    const winRate = total ? Math.round(((wins + draws * 0.5) / total) * 100) : 0;
+    const scanned = colorGames.filter(
+      (g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0
+    ).length;
+
+    let adheredCount = 0;
+    const sampleForAdherence = colorGames.slice(0, 200);
+    for (const g of sampleForAdherence) {
+      const diff = diffGameWithRepertoire(g, nodesMap);
+      if (diff.inBookPlies >= 6 || diff.firstDeviationPly == null) adheredCount++;
+    }
+    const adherencePct = sampleForAdherence.length
+      ? Math.round((adheredCount / sampleForAdherence.length) * 100)
+      : 0;
+
+    return { total, winRate, scanned, adherencePct, leaksCount: colorDrops.length };
+  }, [games, activeColor, nodesMap, colorDrops.length]);
+
+  const mostPlayedForColor = useMemo(
+    () => frequencies.userMostPlayed.filter((o) => o.userColor === activeColor).slice(0, 4),
+    [frequencies.userMostPlayed, activeColor]
   );
 
   // If navigated with a target leak FEN from Scouting Report, load it and draw arrows once data loads
@@ -712,6 +741,94 @@ function OpeningLabContent() {
         </div>
       )}
 
+      {/* Calm Opening Health Summary Strip (Active Color) */}
+      <section
+        className="rounded-xl border grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x"
+        style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+      >
+        <div className="px-5 py-3.5 space-y-0.5" style={{ borderColor: "var(--border)" }}>
+          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+            {activeColor === "white" ? "White" : "Black"} Score
+          </div>
+          <div className="text-xl font-semibold tabular-nums">
+            {colorHealth.total > 0 ? `${colorHealth.winRate}%` : "—"}
+          </div>
+          <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+            {colorHealth.total} games played
+          </div>
+        </div>
+        <div className="px-5 py-3.5 space-y-0.5" style={{ borderColor: "var(--border)" }}>
+          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+            Moves 1–10 Coverage
+          </div>
+          <div className="text-xl font-semibold tabular-nums">
+            {colorHealth.total > 0 ? `${colorHealth.scanned}/${colorHealth.total}` : "—"}
+          </div>
+          <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+            {colorHealth.leaksCount} recurring -1.5+ leak{colorHealth.leaksCount === 1 ? "" : "s"}
+          </div>
+        </div>
+        <div className="px-5 py-3.5 space-y-0.5" style={{ borderColor: "var(--border)" }}>
+          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+            Prep Adherence (Move 3+)
+          </div>
+          <div className="text-xl font-semibold tabular-nums">
+            {colorHealth.total > 0 ? `${colorHealth.adherencePct}%` : "—"}
+          </div>
+          <div className="text-[11px]" style={{ color: "var(--muted)" }}>
+            Games staying in your planned lines
+          </div>
+        </div>
+      </section>
+
+      {/* Most Played Real Openings Strip (Active Color) */}
+      {mostPlayedForColor.length > 0 && (
+        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {mostPlayedForColor.map((op) => {
+            const wPct = Math.round((op.wins / op.games) * 100);
+            const dPct = Math.round((op.draws / op.games) * 100);
+            const lPct = Math.max(0, 100 - wPct - dPct);
+            const leakCount = colorDrops.filter(
+              (d) =>
+                d.openingName.toLowerCase().includes(op.ecoName.toLowerCase().split(":")[0].trim())
+            ).length;
+            return (
+              <button
+                key={`${op.userColor}-${op.ecoName}`}
+                type="button"
+                onClick={() => {
+                  setActiveLeak(null);
+                  setCustomStartFen(null);
+                  setMoveHistorySan(op.sampleMoves.slice(0, 8));
+                  setOrientation(op.userColor);
+                  setRightTab(leakCount > 0 ? "leaks" : "lines");
+                }}
+                className="text-left rounded-xl border px-3.5 py-2.5 hover:border-emerald-500/45 transition-colors cursor-pointer space-y-1.5"
+                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                  <span style={{ color: "var(--muted)" }}>{op.games} games</span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="font-medium text-emerald-400">{op.winRate}%</span>
+                    {leakCount > 0 && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-400" title={`${leakCount} leak(s)`} />
+                    )}
+                  </span>
+                </div>
+                <div className="text-xs font-medium truncate" title={op.ecoName}>
+                  {op.ecoName}
+                </div>
+                <div className="h-1.5 rounded-full overflow-hidden flex bg-black/30">
+                  <div className="bg-emerald-500" style={{ width: `${wPct}%` }} />
+                  <div className="bg-stone-400" style={{ width: `${dPct}%` }} />
+                  <div className="bg-rose-400" style={{ width: `${lPct}%` }} />
+                </div>
+              </button>
+            );
+          })}
+        </section>
+      )}
+
       {/* Single Compact Row of System Pills (Active Color Only) */}
       {colorFamilies.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
@@ -973,9 +1090,15 @@ function OpeningLabContent() {
                   className="rounded-xl border p-8 text-center space-y-3"
                   style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
                 >
-                  <div className="text-sm font-medium">No opening scans yet</div>
+                  <div className="text-sm font-medium">
+                    {scanState
+                      ? `Auto-scanning moves 1–10 (${scanState.done + 1}/${scanState.total})…`
+                      : "Waiting for moves 1–10 scan"}
+                  </div>
                   <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-                    Scan moves 1–10 across all loaded games (default) or just the last 3 months with local Stockfish 19 to uncover every -1.5+ eval drop and deviation from your prep.
+                    {scanState
+                      ? "Leaks (-1.5+ eval drops and prep deviations) appear here live as each game finishes."
+                      : "Scan moves 1–10 across all loaded games (default) or just the last 3 months with local Stockfish 19 to uncover every -1.5+ eval drop and deviation from your prep."}
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button

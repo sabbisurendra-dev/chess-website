@@ -3,7 +3,16 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CheckCircle2, Cpu, ExternalLink, Eye, Lightbulb, RotateCcw } from "lucide-react";
+import {
+  ArrowRight,
+  CheckCircle2,
+  Cpu,
+  ExternalLink,
+  Eye,
+  Lightbulb,
+  RotateCcw,
+  Sparkles,
+} from "lucide-react";
 import type {
   BoardArrow,
   BoardCircle,
@@ -20,30 +29,83 @@ import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
 import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
+type MistakeView = "practice" | "motifs" | "habits";
+type PracticeFocus = "unsolved" | "opening" | "severe" | "all";
+
+interface DailyProgress {
+  solvedIds: string[];
+  attempts: number;
+  correct: number;
+}
+
+const DAILY_GOAL = 15;
+
+function getTodayStorageKey(): string {
+  const d = new Date();
+  return `chess-analyzer-daily-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
+    2,
+    "0"
+  )}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function loadTodayProgress(): DailyProgress {
+  if (typeof window === "undefined") return { solvedIds: [], attempts: 0, correct: 0 };
+  try {
+    const raw = localStorage.getItem(getTodayStorageKey());
+    if (!raw) return { solvedIds: [], attempts: 0, correct: 0 };
+    const parsed = JSON.parse(raw);
+    return {
+      solvedIds: Array.isArray(parsed.solvedIds) ? parsed.solvedIds : [],
+      attempts: Number(parsed.attempts || 0),
+      correct: Number(parsed.correct || 0),
+    };
+  } catch {
+    return { solvedIds: [], attempts: 0, correct: 0 };
+  }
+}
+
+function saveTodayProgress(p: DailyProgress) {
+  try {
+    localStorage.setItem(getTodayStorageKey(), JSON.stringify(p));
+  } catch {
+    // ignore quota issues
+  }
+}
+
 function MistakePatternsContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { setContextState } = useChessAi();
+  const { setContextState, askAi } = useChessAi();
   const { username: activeUser, scanState, dataVersion, startScan } = useSyncAndScan();
 
   const paramView = searchParams.get("view");
   const paramMotif = searchParams.get("motif") || "all";
 
-  const [view, setView] = useState<"motifs" | "habits">(
-    paramView === "habits" ? "habits" : "motifs"
+  const [view, setView] = useState<MistakeView>(
+    paramView === "motifs" || paramView === "habits"
+      ? paramView
+      : paramMotif && paramMotif !== "all"
+        ? "practice"
+        : "practice"
   );
+  const [focus, setFocus] = useState<PracticeFocus>("unsolved");
   const [selectedMotif, setSelectedMotif] = useState<string>(paramMotif);
 
   const [username, setUsername] = useState("ssaabbbbii");
   const [games, setGames] = useState<StoredGame[]>([]);
   const [blunders, setBlunders] = useState<PersonalBlunderPuzzle[]>([]);
 
-  // Drill state
+  // Daily workout state
+  const [daily, setDaily] = useState<DailyProgress>({ solvedIds: [], attempts: 0, correct: 0 });
   const [activeId, setActiveId] = useState<string>("");
   const [solved, setSolved] = useState(false);
   const [showHint, setShowHint] = useState(false);
   const [showAnswer, setShowAnswer] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  useEffect(() => {
+    setDaily(loadTodayProgress());
+  }, []);
 
   const loadData = useCallback(async (explicitUser?: string) => {
     await ensureSeeded();
@@ -76,22 +138,14 @@ function MistakePatternsContent() {
   }, [loadData, activeUser, dataVersion]);
 
   useEffect(() => {
-    if (paramView === "habits") setView("habits");
-    else if (paramView === "motifs") setView("motifs");
+    if (paramView === "practice" || paramView === "motifs" || paramView === "habits") {
+      setView(paramView);
+    }
   }, [paramView]);
 
   useEffect(() => {
     if (paramMotif && paramMotif !== "all") setSelectedMotif(paramMotif);
   }, [paramMotif]);
-
-  useEffect(() => {
-    setContextState({
-      pageName: "Mistake Patterns",
-      username,
-      activeGame: null,
-      activeAnalyzedPly: undefined,
-    });
-  }, [username, setContextState]);
 
   const motifData = useMemo(() => mineTacticalMotifs(games, blunders), [games, blunders]);
   const habits = useMemo(() => analyzeBehavioralHabits(games), [games]);
@@ -101,29 +155,72 @@ function MistakePatternsContent() {
     return games.filter((g) => !g.analyzed && g.endTime >= cutoffSec).length;
   }, [games]);
 
-  const filteredInstances = useMemo(() => {
-    if (selectedMotif === "all") return motifData.instances;
-    return motifData.instances.filter((i) => i.motif === selectedMotif);
-  }, [motifData.instances, selectedMotif]);
+  const practiceQueue = useMemo(() => {
+    let list = motifData.instances;
+    if (selectedMotif !== "all") {
+      list = list.filter((i) => i.motif === selectedMotif);
+    }
+    if (focus === "unsolved") {
+      const unsolved = list.filter((i) => i.solvedCount === 0);
+      if (unsolved.length > 0) list = unsolved;
+    } else if (focus === "opening") {
+      list = list.filter((i) => i.ply <= 20);
+    } else if (focus === "severe") {
+      list = list.filter((i) => i.cpLoss >= 300);
+    }
+    return list;
+  }, [motifData.instances, selectedMotif, focus]);
 
   useEffect(() => {
-    if (filteredInstances.length === 0) {
+    if (practiceQueue.length === 0) {
       setActiveId("");
       return;
     }
-    if (!filteredInstances.some((i) => i.id === activeId)) {
-      setActiveId(filteredInstances[0].id);
+    if (!practiceQueue.some((i) => i.id === activeId)) {
+      setActiveId(practiceQueue[0].id);
       setSolved(false);
       setShowHint(false);
       setShowAnswer(false);
       setFeedback(null);
     }
-  }, [filteredInstances, activeId]);
+  }, [practiceQueue, activeId]);
 
-  const activeInstance: PersonalMistakeInstance | null = useMemo(
-    () => filteredInstances.find((i) => i.id === activeId) || null,
-    [filteredInstances, activeId]
+  const activeIdx = useMemo(
+    () => practiceQueue.findIndex((i) => i.id === activeId),
+    [practiceQueue, activeId]
   );
+  const activeInstance: PersonalMistakeInstance | null =
+    activeIdx >= 0 ? practiceQueue[activeIdx] : practiceQueue[0] || null;
+
+  useEffect(() => {
+    setContextState({
+      pageName: "Mistake Patterns",
+      username,
+      currentFen: activeInstance?.fenBefore,
+      currentPly: activeInstance?.ply,
+      activeGame: null,
+      activeAnalyzedPly: activeInstance
+        ? {
+            ply: activeInstance.ply,
+            moveSan: activeInstance.playedMoveSan,
+            moveUci: activeInstance.playedMoveUci,
+            fenBefore: activeInstance.fenBefore,
+            fenAfter: activeInstance.fenAfter,
+            evalBeforeCp: 0,
+            evalAfterCp: -activeInstance.cpLoss,
+            bestMoveUci: activeInstance.bestMoveUci,
+            bestMoveSan: activeInstance.bestMoveSan,
+            pvSan: activeInstance.pvSan,
+            refutationPvSan: activeInstance.refutationPvSan,
+            cpLoss: activeInstance.cpLoss,
+            classification: activeInstance.cpLoss >= 250 ? "blunder" : "mistake",
+            coachExplanation: activeInstance.coachExplanation,
+            shortSummary: activeInstance.coachExplanation,
+            phase: activeInstance.phase,
+          }
+        : undefined,
+    });
+  }, [username, activeInstance, setContextState]);
 
   const boardArrows = useMemo<BoardArrow[]>(() => {
     if (!activeInstance || !showAnswer) return [];
@@ -153,22 +250,47 @@ function MistakePatternsContent() {
     return [];
   }, [activeInstance, showHint, showAnswer]);
 
-  const switchView = (next: "motifs" | "habits") => {
+  const switchView = (next: MistakeView, motif?: string) => {
     setView(next);
     const params = new URLSearchParams(searchParams.toString());
     params.set("view", next);
+    if (motif) {
+      setSelectedMotif(motif);
+      if (motif === "all") params.delete("motif");
+      else params.set("motif", motif);
+    }
     router.replace(`/mistakes?${params.toString()}`, { scroll: false });
   };
 
-  const selectInstance = (inst: PersonalMistakeInstance) => {
-    setActiveId(inst.id);
+  const resetExerciseUi = () => {
     setSolved(false);
     setShowHint(false);
     setShowAnswer(false);
     setFeedback(null);
   };
 
+  const goNextExercise = () => {
+    if (practiceQueue.length === 0) return;
+    const nextIdx = activeIdx >= 0 ? (activeIdx + 1) % practiceQueue.length : 0;
+    setActiveId(practiceQueue[nextIdx].id);
+    resetExerciseUi();
+  };
+
   const persistAttempt = async (inst: PersonalMistakeInstance, didSolve: boolean) => {
+    setDaily((prev) => {
+      const nextSolvedIds =
+        didSolve && !prev.solvedIds.includes(inst.id)
+          ? [...prev.solvedIds, inst.id]
+          : prev.solvedIds;
+      const next: DailyProgress = {
+        solvedIds: nextSolvedIds,
+        attempts: prev.attempts + 1,
+        correct: prev.correct + (didSolve ? 1 : 0),
+      };
+      saveTodayProgress(next);
+      return next;
+    });
+
     const existing = await db.personalBlunders.get(inst.id);
     if (existing) {
       existing.solvedCount += didSolve ? 1 : 0;
@@ -196,6 +318,7 @@ function MistakePatternsContent() {
         lastAttemptAt: Date.now(),
       });
     }
+
     setBlunders((prev) => {
       const idx = prev.findIndex((b) => b.id === inst.id);
       if (idx >= 0) {
@@ -232,7 +355,12 @@ function MistakePatternsContent() {
     });
   };
 
-  const handleBoardMove = async (mv: { from: string; to: string; promotion?: string; san: string }) => {
+  const handleBoardMove = async (mv: {
+    from: string;
+    to: string;
+    promotion?: string;
+    san: string;
+  }) => {
     if (!activeInstance || solved) return;
     const playedUci = `${mv.from}${mv.to}${mv.promotion || ""}`;
     const isCorrect =
@@ -243,13 +371,13 @@ function MistakePatternsContent() {
       setShowAnswer(true);
       setFeedback({
         ok: true,
-        msg: `Nice find! ${activeInstance.bestMoveSan} is the best move. ${activeInstance.coachExplanation}`,
+        msg: `Solved! ${activeInstance.bestMoveSan} is best here. ${activeInstance.coachExplanation}`,
       });
       await persistAttempt(activeInstance, true);
     } else {
       setFeedback({
         ok: false,
-        msg: `${mv.san} isn't the strongest move here. Try again, or use Hint / Show Answer.`,
+        msg: `${mv.san} isn't the strongest move. Try again, or tap Hint / Show Answer.`,
       });
       await persistAttempt(activeInstance, false);
     }
@@ -265,6 +393,11 @@ function MistakePatternsContent() {
     habits.colorSplit.white.losses + habits.colorSplit.black.losses
   );
 
+  const solvedToday = daily.solvedIds.length;
+  const dailyPct = Math.min(100, Math.round((solvedToday / DAILY_GOAL) * 100));
+  const sessionAcc =
+    daily.attempts > 0 ? Math.round((daily.correct / daily.attempts) * 100) : null;
+
   return (
     <div className="space-y-6">
       {/* Calm Header */}
@@ -272,7 +405,7 @@ function MistakePatternsContent() {
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight">Mistake Patterns</h1>
           <p className="text-xs" style={{ color: "var(--muted)" }}>
-            Primary: recurring tactical motifs · Secondary: behavioral habits
+            Daily 15-min workout from your real games · deep motif &amp; habit breakdowns
           </p>
         </div>
 
@@ -281,24 +414,26 @@ function MistakePatternsContent() {
             className="inline-flex rounded-lg border p-0.5 text-xs"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
           >
-            <button
-              type="button"
-              onClick={() => switchView("motifs")}
-              className={`px-3 py-1 rounded-md font-medium cursor-pointer transition-colors ${
-                view === "motifs" ? "bg-white/[0.09] text-[var(--text)]" : "opacity-65 hover:opacity-100"
-              }`}
-            >
-              Tactical Motifs
-            </button>
-            <button
-              type="button"
-              onClick={() => switchView("habits")}
-              className={`px-3 py-1 rounded-md font-medium cursor-pointer transition-colors ${
-                view === "habits" ? "bg-white/[0.09] text-[var(--text)]" : "opacity-65 hover:opacity-100"
-              }`}
-            >
-              Behavioral Habits
-            </button>
+            {(
+              [
+                { id: "practice", label: "Daily Practice" },
+                { id: "motifs", label: "Tactical Motifs" },
+                { id: "habits", label: "Behavioral Habits" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => switchView(opt.id)}
+                className={`px-3 py-1 rounded-md font-medium cursor-pointer transition-colors ${
+                  view === opt.id
+                    ? "bg-white/[0.09] text-[var(--text)]"
+                    : "opacity-65 hover:opacity-100"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
           </div>
 
           {scanState ? (
@@ -338,25 +473,30 @@ function MistakePatternsContent() {
         </div>
       </header>
 
-      {/* TAB 1: TACTICAL MOTIFS (PRIMARY) */}
-      {view === "motifs" && (
+      {/* VIEW 1: DAILY PRACTICE (PRIMARY DEFAULT 15–20 MIN WORKOUT) */}
+      {view === "practice" && (
         <>
           {motifData.totalMistakes === 0 ? (
             <section
               className="rounded-xl border p-10 text-center space-y-3"
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
-              <h2 className="text-base font-semibold">No scanned mistakes yet</h2>
+              <h2 className="text-base font-semibold">
+                {scanState
+                  ? `Auto-scanning your games (${scanState.done + 1}/${scanState.total})…`
+                  : "No mistake exercises ready yet"}
+              </h2>
               <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-                Run a fast Stockfish scan on your synced games to classify recurring blunders into Hanging Pieces, Forks, Pins, Back-Rank threats, and more.
+                {scanState
+                  ? "Exercises from your actual played blunders and mistakes will appear right here automatically as games finish scanning."
+                  : "Scan your games to turn every real blunder into a bite-sized daily exercise."}
               </p>
-              {unanalyzedCount > 0 && (
+              {!scanState && unanalyzedCount > 0 && (
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"
-                    disabled={Boolean(scanState)}
                     onClick={() => startScan({ scope: "all", kind: "full" })}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
                   >
                     <Cpu className="w-3.5 h-3.5" />
                     <span className="tabular-nums">Scan All Games ({unanalyzedCount})</span>
@@ -364,9 +504,8 @@ function MistakePatternsContent() {
                   {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedCount && (
                     <button
                       type="button"
-                      disabled={Boolean(scanState)}
                       onClick={() => startScan({ scope: "3m", kind: "full" })}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer"
                       style={{ borderColor: "var(--border)" }}
                     >
                       <span className="tabular-nums">Last 3 Months ({unanalyzed3mCount})</span>
@@ -377,247 +516,381 @@ function MistakePatternsContent() {
             </section>
           ) : (
             <div className="space-y-5">
-              {/* Motif Selector Strip */}
-              <section className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSelectedMotif("all")}
-                  className={`px-3 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer ${
-                    selectedMotif === "all"
-                      ? "border-emerald-500/50 bg-emerald-500/12 text-[var(--text)]"
-                      : "hover:bg-white/[0.04]"
-                  }`}
-                  style={
-                    selectedMotif !== "all"
-                      ? { backgroundColor: "var(--surface)", borderColor: "var(--border)", color: "var(--muted)" }
-                      : undefined
-                  }
-                >
-                  All Motifs · <span className="tabular-nums">{motifData.totalMistakes}</span>
-                </button>
-
-                {motifData.buckets.map((b) => {
-                  const active = selectedMotif === b.motif;
-                  return (
-                    <button
-                      key={b.motif}
-                      type="button"
-                      onClick={() => setSelectedMotif(b.motif)}
-                      className={`px-3 py-1.5 rounded-lg border text-xs transition-colors cursor-pointer inline-flex items-center gap-2 ${
-                        active
-                          ? "border-emerald-500/50 bg-emerald-500/12 text-[var(--text)]"
-                          : "hover:bg-white/[0.04]"
-                      }`}
-                      style={
-                        !active
-                          ? { backgroundColor: "var(--surface)", borderColor: "var(--border)", color: "var(--muted)" }
-                          : undefined
-                      }
-                    >
-                      <span className="font-medium">{b.motif}</span>
-                      <span className="tabular-nums opacity-75">
-                        {b.count} ({b.sharePct}%) · -{(b.avgCpLoss / 100).toFixed(1)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </section>
-
-              {/* 2-Col Personal Blunder Drill Workspace */}
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-                {/* Left: Mistake List */}
-                <div
-                  className="xl:col-span-5 rounded-xl border overflow-hidden"
-                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  <div
-                    className="px-4 py-3 border-b text-xs font-medium flex items-center justify-between"
-                    style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
-                  >
-                    <span>
-                      {selectedMotif === "all" ? "All Recurring Mistakes" : selectedMotif}
+              {/* Calm Daily Workout Progress Strip */}
+              <section
+                className="rounded-xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+              >
+                <div className="space-y-2 flex-1 max-w-md">
+                  <div className="flex items-center justify-between text-xs tabular-nums">
+                    <span className="font-medium">
+                      Daily Goal · {solvedToday} / {DAILY_GOAL} solved today
                     </span>
-                    <span className="tabular-nums" style={{ color: "var(--muted)" }}>
-                      {filteredInstances.length}
+                    <span style={{ color: "var(--muted)" }}>
+                      {sessionAcc != null ? `${sessionAcc}% accuracy` : "15–20 min workout"}
                     </span>
                   </div>
-
-                  <div className="divide-y max-h-[560px] overflow-y-auto scroller" style={{ borderColor: "var(--border)" }}>
-                    {filteredInstances.map((inst) => {
-                      const active = activeInstance?.id === inst.id;
-                      return (
-                        <button
-                          key={inst.id}
-                          type="button"
-                          onClick={() => selectInstance(inst)}
-                          className={`w-full text-left px-4 py-3 text-xs transition-colors cursor-pointer flex items-center justify-between gap-3 ${
-                            active ? "bg-emerald-500/[0.08]" : "hover:bg-white/[0.03]"
-                          }`}
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex items-center gap-1.5 font-medium">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 border ${
-                                  inst.userColor === "white"
-                                    ? "bg-stone-100 border-stone-400"
-                                    : "bg-stone-900 border-stone-500"
-                                }`}
-                              />
-                              <span className="truncate">{inst.openingName}</span>
-                              {inst.solvedCount > 0 && (
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                              )}
-                            </div>
-                            <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
-                              Move {inst.moveNumber} · Played{" "}
-                              <span className="font-mono text-rose-400">{inst.playedMoveSan}</span> ·{" "}
-                              {inst.motif}
-                            </div>
-                          </div>
-                          <span className="font-mono font-semibold text-rose-400 tabular-nums shrink-0">
-                            -{(inst.cpLoss / 100).toFixed(1)}
-                          </span>
-                        </button>
-                      );
-                    })}
+                  <div
+                    className="h-1.5 rounded-full overflow-hidden"
+                    style={{ backgroundColor: "var(--surface-2)" }}
+                  >
+                    <div
+                      className="h-full bg-emerald-500 transition-all"
+                      style={{ width: `${dailyPct}%` }}
+                    />
                   </div>
                 </div>
 
-                {/* Right: Interactive Drill Board */}
-                <div
-                  className="xl:col-span-7 rounded-xl border p-5 space-y-4"
-                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
-                >
-                  {activeInstance ? (
-                    <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: "unsolved", label: "Unsolved / Due" },
+                      { id: "opening", label: "Opening (≤ Move 10)" },
+                      { id: "severe", label: "Worst (-3.0+)" },
+                      { id: "all", label: "All Mistakes" },
+                    ] as const
+                  ).map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        setFocus(f.id);
+                        resetExerciseUi();
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs border cursor-pointer ${
+                        focus === f.id
+                          ? "bg-white/[0.09] border-white/20 text-[var(--text)]"
+                          : "border-transparent hover:bg-white/[0.04]"
+                      }`}
+                      style={focus !== f.id ? { color: "var(--muted)" } : undefined}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+
+                  {selectedMotif !== "all" && (
+                    <button
+                      type="button"
+                      onClick={() => switchView("practice", "all")}
+                      className="px-2.5 py-1 rounded-md text-xs border border-emerald-500/35 bg-emerald-500/15 text-emerald-300 cursor-pointer"
+                    >
+                      {selectedMotif} ×
+                    </button>
+                  )}
+                </div>
+              </section>
+
+              {/* Centered Distraction-Free Practice Board */}
+              {activeInstance ? (
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+                  <div
+                    className="xl:col-span-7 rounded-xl border p-5 space-y-4"
+                    style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                  >
+                    <div className="flex items-start justify-between gap-3">
                       <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-medium text-emerald-400">
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="font-medium text-emerald-400">
                             {activeInstance.motif}
                           </span>
-                          <span className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+                          <span style={{ color: "var(--muted)" }}>·</span>
+                          <span style={{ color: "var(--muted)" }}>
                             {activeInstance.openingName} · Move {activeInstance.moveNumber}
                           </span>
                         </div>
                         <p className="text-sm font-medium">
-                          In this game you played{" "}
+                          You played{" "}
                           <span className="font-mono text-rose-400">
                             {activeInstance.playedMoveSan}
                           </span>{" "}
-                          (-{(activeInstance.cpLoss / 100).toFixed(1)}). Find the better move.
+                          (-{(activeInstance.cpLoss / 100).toFixed(1)}). Find the stronger move.
                         </p>
                       </div>
+                      <span
+                        className="text-xs font-mono tabular-nums shrink-0 px-2 py-1 rounded border"
+                        style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+                      >
+                        {activeIdx + 1} / {practiceQueue.length}
+                      </span>
+                    </div>
 
-                      <div className="max-w-[440px]">
-                        <InteractiveBoard
-                          key={activeInstance.id + (solved ? "-s" : "")}
-                          fen={activeInstance.fenBefore}
-                          orientation={activeInstance.userColor}
-                          interactive={!solved}
-                          arrows={boardArrows}
-                          circles={boardCircles}
-                          onMove={handleBoardMove}
-                        />
+                    <div className="max-w-[460px] mx-auto">
+                      <InteractiveBoard
+                        key={activeInstance.id + (solved ? "-solved" : "")}
+                        fen={activeInstance.fenBefore}
+                        orientation={activeInstance.userColor}
+                        interactive={!solved}
+                        arrows={boardArrows}
+                        circles={boardCircles}
+                        onMove={handleBoardMove}
+                      />
+                    </div>
+
+                    {feedback && (
+                      <div
+                        className={`rounded-lg border px-3.5 py-2.5 text-xs ${
+                          feedback.ok
+                            ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
+                            : "border-rose-500/35 bg-rose-500/10 text-rose-200"
+                        }`}
+                      >
+                        {feedback.msg}
+                      </div>
+                    )}
+
+                    {showAnswer && !feedback?.ok && (
+                      <div
+                        className="rounded-lg border px-3.5 py-2.5 text-xs space-y-1"
+                        style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                      >
+                        <div>
+                          Best move:{" "}
+                          <span className="font-mono font-semibold text-emerald-400">
+                            {activeInstance.bestMoveSan}
+                          </span>{" "}
+                          (green) vs played{" "}
+                          <span className="font-mono text-rose-400">
+                            {activeInstance.playedMoveSan}
+                          </span>{" "}
+                          (red)
+                        </div>
+                        <p style={{ color: "var(--muted)" }}>{activeInstance.coachExplanation}</p>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowHint(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          <Lightbulb className="w-3.5 h-3.5 text-amber-300" /> Hint
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowAnswer(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          <Eye className="w-3.5 h-3.5 opacity-75" /> Show Answer
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            askAi(
+                              `Explain this mistake from my game (${activeInstance.openingName}, Move ${activeInstance.moveNumber}, motif: ${activeInstance.motif}): I played ${activeInstance.playedMoveSan} (-${(activeInstance.cpLoss / 100).toFixed(1)} eval drop). Why is ${activeInstance.bestMoveSan} much better?`
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 text-xs font-medium hover:bg-emerald-500/20 cursor-pointer"
+                        >
+                          <Sparkles className="w-3.5 h-3.5" /> Ask AI Why
+                        </button>
                       </div>
 
-                      {feedback && (
-                        <div
-                          className={`rounded-lg border px-3.5 py-2.5 text-xs ${
-                            feedback.ok
-                              ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                              : "border-rose-500/35 bg-rose-500/10 text-rose-200"
-                          }`}
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={resetExerciseUi}
+                          className="p-1.5 rounded-lg border hover:bg-white/[0.04] cursor-pointer"
+                          style={{ borderColor: "var(--border)" }}
+                          title="Reset position"
                         >
-                          {feedback.msg}
-                        </div>
-                      )}
-
-                      {showAnswer && !feedback?.ok && (
-                        <div
-                          className="rounded-lg border px-3.5 py-2.5 text-xs space-y-1"
-                          style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
+                          <RotateCcw className="w-3.5 h-3.5 opacity-75" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={goNextExercise}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
                         >
-                          <div>
-                            Best move:{" "}
-                            <span className="font-mono font-semibold text-emerald-400">
-                              {activeInstance.bestMoveSan}
-                            </span>{" "}
-                            (green) vs played{" "}
-                            <span className="font-mono text-rose-400">
-                              {activeInstance.playedMoveSan}
-                            </span>{" "}
-                            (red)
-                          </div>
-                          <p style={{ color: "var(--muted)" }}>{activeInstance.coachExplanation}</p>
-                        </div>
-                      )}
+                          <span>Next Exercise</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
 
-                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => setShowHint(true)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer"
-                            style={{ borderColor: "var(--border)" }}
+                    <div
+                      className="pt-2 border-t flex flex-wrap items-center justify-between gap-2 text-xs"
+                      style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+                    >
+                      <span>
+                        {activeInstance.solvedCount > 0
+                          ? `Solved ${activeInstance.solvedCount}× before`
+                          : "Unsolved real-game mistake"}
+                      </span>
+                      <div className="flex items-center gap-3">
+                        <Link
+                          href={`/games?game=${encodeURIComponent(activeInstance.gameId)}&ply=${activeInstance.ply}`}
+                          className="hover:underline"
+                        >
+                          Review in Games
+                        </Link>
+                        {activeInstance.gameUrl && (
+                          <a
+                            href={activeInstance.gameUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 hover:underline"
                           >
-                            <Lightbulb className="w-3.5 h-3.5 text-amber-300" /> Show Hint
-                          </button>
+                            Chess.com <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Quiet Queue Panel */}
+                  <div
+                    className="xl:col-span-5 rounded-xl border overflow-hidden"
+                    style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                  >
+                    <div
+                      className="px-4 py-3 border-b text-xs font-medium flex items-center justify-between"
+                      style={{ borderColor: "var(--border)", backgroundColor: "var(--surface-2)" }}
+                    >
+                      <span>Up Next in Workout</span>
+                      <button
+                        type="button"
+                        onClick={() => switchView("motifs")}
+                        className="text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        Browse by Motif →
+                      </button>
+                    </div>
+                    <div
+                      className="divide-y max-h-[540px] overflow-y-auto scroller"
+                      style={{ borderColor: "var(--border)" }}
+                    >
+                      {practiceQueue.slice(0, 40).map((inst) => {
+                        const active = activeInstance.id === inst.id;
+                        return (
                           <button
-                            type="button"
-                            onClick={() => setShowAnswer(true)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer"
-                            style={{ borderColor: "var(--border)" }}
-                          >
-                            <Eye className="w-3.5 h-3.5 opacity-75" /> Show Answer
-                          </button>
-                          <button
+                            key={inst.id}
                             type="button"
                             onClick={() => {
-                              setSolved(false);
-                              setShowHint(false);
-                              setShowAnswer(false);
-                              setFeedback(null);
+                              setActiveId(inst.id);
+                              resetExerciseUi();
                             }}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs hover:bg-white/[0.04] cursor-pointer"
-                            style={{ borderColor: "var(--border)" }}
+                            className={`w-full text-left px-4 py-2.5 text-xs transition-colors cursor-pointer flex items-center justify-between gap-3 ${
+                              active ? "bg-emerald-500/[0.08]" : "hover:bg-white/[0.03]"
+                            }`}
                           >
-                            <RotateCcw className="w-3.5 h-3.5 opacity-75" /> Reset
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 font-medium">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 border ${
+                                    inst.userColor === "white"
+                                      ? "bg-stone-100 border-stone-400"
+                                      : "bg-stone-900 border-stone-500"
+                                  }`}
+                                />
+                                <span className="truncate">{inst.openingName}</span>
+                                {inst.solvedCount > 0 && (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                )}
+                              </div>
+                              <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
+                                Move {inst.moveNumber} ·{" "}
+                                <span className="font-mono text-rose-400">{inst.playedMoveSan}</span>{" "}
+                                · {inst.motif}
+                              </div>
+                            </div>
+                            <span className="font-mono font-semibold text-rose-400 tabular-nums shrink-0">
+                              -{(inst.cpLoss / 100).toFixed(1)}
+                            </span>
                           </button>
-                        </div>
-
-                        <div className="flex items-center gap-3 text-xs" style={{ color: "var(--muted)" }}>
-                          <Link
-                            href={`/games?game=${encodeURIComponent(activeInstance.gameId)}&ply=${activeInstance.ply}`}
-                            className="hover:underline"
-                          >
-                            Review in Games
-                          </Link>
-                          {activeInstance.gameUrl && (
-                            <a
-                              href={activeInstance.gameUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 hover:underline"
-                            >
-                              Open on Chess.com <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="py-12 text-center text-xs" style={{ color: "var(--muted)" }}>
-                      Select a mistake from the list to practice it.
+                        );
+                      })}
                     </div>
-                  )}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div
+                  className="rounded-xl border p-8 text-center text-xs"
+                  style={{
+                    backgroundColor: "var(--surface)",
+                    borderColor: "var(--border)",
+                    color: "var(--muted)",
+                  }}
+                >
+                  No mistakes match this focus filter yet. Try switching to{" "}
+                  <button
+                    type="button"
+                    onClick={() => setFocus("all")}
+                    className="text-emerald-400 hover:underline cursor-pointer"
+                  >
+                    All Mistakes
+                  </button>
+                  .
+                </div>
+              )}
             </div>
           )}
         </>
       )}
 
-      {/* TAB 2: BEHAVIORAL HABITS (SECONDARY) */}
+      {/* VIEW 2: TACTICAL MOTIFS (DEEP BREAKDOWN) */}
+      {view === "motifs" && (
+        <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {motifData.buckets.length === 0 ? (
+            <div
+              className="md:col-span-2 lg:col-span-3 rounded-xl border p-8 text-center text-xs"
+              style={{
+                backgroundColor: "var(--surface)",
+                borderColor: "var(--border)",
+                color: "var(--muted)",
+              }}
+            >
+              {scanState
+                ? `Auto-scanning (${scanState.done + 1}/${scanState.total}) — tactical motif breakdown populates live.`
+                : "No tactical motifs recorded yet."}
+            </div>
+          ) : (
+            motifData.buckets.map((b) => {
+              const solvePct = b.count ? Math.round((b.solvedCount / b.count) * 100) : 0;
+              return (
+                <div
+                  key={b.motif}
+                  className="rounded-xl border p-5 flex flex-col justify-between gap-4"
+                  style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+                >
+                  <div className="space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <h2 className="text-sm font-semibold">{b.motif}</h2>
+                      <span className="text-xs font-mono text-rose-400 tabular-nums shrink-0">
+                        -{(b.avgCpLoss / 100).toFixed(1)}
+                      </span>
+                    </div>
+                    <div className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
+                      {b.count} mistakes · {b.sharePct}% of total · {b.solvedCount} practiced
+                    </div>
+                    <div
+                      className="h-1.5 rounded-full overflow-hidden"
+                      style={{ backgroundColor: "var(--surface-2)" }}
+                    >
+                      <div
+                        className="h-full bg-emerald-500 rounded-full"
+                        style={{ width: `${solvePct}%` }}
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => switchView("practice", b.motif)}
+                    className="w-full px-3 py-1.5 rounded-lg border text-xs font-medium hover:border-emerald-500/45 hover:bg-emerald-500/10 transition-colors cursor-pointer"
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    Practice {b.motif} →
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </section>
+      )}
+
+      {/* VIEW 3: BEHAVIORAL HABITS (SECONDARY) */}
       {view === "habits" && (
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* 1. Thrown Wins */}
@@ -699,7 +972,10 @@ function MistakePatternsContent() {
                         className="h-1.5 rounded-full overflow-hidden"
                         style={{ backgroundColor: "var(--surface-2)" }}
                       >
-                        <div className="h-full bg-amber-400/80 rounded-full" style={{ width: `${pct}%` }} />
+                        <div
+                          className="h-full bg-amber-400/80 rounded-full"
+                          style={{ width: `${pct}%` }}
+                        />
                       </div>
                     </div>
                   );
@@ -736,7 +1012,10 @@ function MistakePatternsContent() {
                       className="h-1.5 rounded-full overflow-hidden"
                       style={{ backgroundColor: "var(--surface-2)" }}
                     >
-                      <div className="h-full bg-emerald-500/80 rounded-full" style={{ width: `${pct}%` }} />
+                      <div
+                        className="h-full bg-emerald-500/80 rounded-full"
+                        style={{ width: `${pct}%` }}
+                      />
                     </div>
                   </div>
                 );

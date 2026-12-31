@@ -101,8 +101,8 @@ export function HistoryStatusBanner() {
             <span className="inline-flex items-center gap-2 font-medium">
               <Cpu className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
               <span className="tabular-nums">
-                Scanning {scanState.scope === "all" ? "All Games" : "Last 3 Months"}
-                {scanState.kind === "openings" ? " (Moves 1–10)" : ""}:{" "}
+                {scanState.phaseLabel ? `${scanState.phaseLabel} · ` : ""}
+                {scanState.scope === "all" ? "All Games" : "Last 3 Months"}:{" "}
                 {scanState.done + 1} / {scanState.total} (
                 {Math.round((scanState.done / Math.max(1, scanState.total)) * 100)}%)
                 {scanState.currentLabel ? ` · ${scanState.currentLabel}` : ""}
