@@ -1,7 +1,7 @@
 import { Chess, type Square } from "chess.js";
 import type { DeeperExplanation, MoveClassification } from "@/types/chess";
 import { getMaterialBalance } from "./fen";
-import { CLASSIFICATION_META } from "./classifier";
+import { CLASSIFICATION_META, formatEvalDropLabel } from "./classifier";
 import { uciToMoveObj } from "./pgn";
 
 export interface CoachInput {
@@ -476,7 +476,7 @@ export function generateCoachExplanation(input: CoachInput): {
           winDrop && winDrop >= 2 ? ` (-${winDrop}%)` : ""
         }`
       : cpLoss > 0
-        ? `Eval impact: -${(cpLoss / 100).toFixed(1)} pawns`
+        ? `Eval impact: ${formatEvalDropLabel(cpLoss)} pawns`
         : "Maintains evaluation";
 
   if (repertoireNote && classification === "book") {

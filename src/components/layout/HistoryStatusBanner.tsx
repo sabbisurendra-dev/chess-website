@@ -12,6 +12,9 @@ export function HistoryStatusBanner() {
     totalArchivesAvailable,
     isFullHistoryLoaded,
     initialized,
+    snapshotLoading,
+    snapshotSaveStatus,
+    clearSnapshotSaveStatus,
     syncState,
     syncError,
     scanState,
@@ -24,18 +27,50 @@ export function HistoryStatusBanner() {
 
   if (!initialized) return null;
 
+  const showSnapshotBar = snapshotLoading;
+  const showSnapshotSaved = Boolean(snapshotSaveStatus) && !snapshotLoading;
   const showSyncBar = Boolean(syncState);
   const showScanBar = Boolean(scanState);
   const showError = Boolean(syncError) && !showSyncBar;
   const showHistoryPrompt =
-    !showSyncBar && !showError && !promptDismissed && !isFullHistoryLoaded;
+    !showSnapshotBar && !showSyncBar && !showError && !promptDismissed && !isFullHistoryLoaded;
 
-  if (!showSyncBar && !showScanBar && !showError && !showHistoryPrompt) {
+  if (!showSnapshotBar && !showSnapshotSaved && !showSyncBar && !showScanBar && !showError && !showHistoryPrompt) {
     return null;
   }
 
   return (
     <div className="space-y-2.5 mb-5 no-print">
+      {/* Saved Snapshot Hydration Bar */}
+      {showSnapshotBar && (
+        <div
+          className="rounded-xl border px-4 py-3 flex items-center gap-2.5 text-xs"
+          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
+          <span className="font-medium">
+            Loading saved archive for <span className="font-mono">@{username}</span>...
+          </span>
+        </div>
+      )}
+
+      {/* Snapshot Saved Confirmation */}
+      {showSnapshotSaved && (
+        <div
+          className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 flex items-center justify-between gap-2 text-xs text-emerald-200"
+        >
+          <span className="tabular-nums">{snapshotSaveStatus}</span>
+          <button
+            type="button"
+            onClick={clearSnapshotSaveStatus}
+            className="p-0.5 opacity-75 hover:opacity-100 cursor-pointer"
+            aria-label="Dismiss snapshot status"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Live Sync Progress */}
       {syncState && (
         <div

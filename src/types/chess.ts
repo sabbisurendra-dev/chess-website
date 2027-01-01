@@ -86,6 +86,7 @@ export interface StoredGame {
   analyzed?: boolean;
   openingScanned?: boolean;
   openingReviewMoves?: AnalyzedPly[];
+  studyMistakes?: AnalyzedPly[];
   reviewDepth?: number;
   whiteAccuracy?: number;
   blackAccuracy?: number;
@@ -147,6 +148,7 @@ export interface AnalyzedPly {
   isForced?: boolean;
   clockRemainingSec?: number;
   phase: "opening" | "middlegame" | "endgame";
+  motif?: string;
 }
 
 export interface PatternFamily {
@@ -332,8 +334,38 @@ export interface UserSettings {
   theme: "dark" | "light" | "system";
   boardTheme: "brown" | "slate" | "green";
   lastSyncedAt?: number;
+  snapshotUpdatedAt?: number;
   syncedMonths: string[];
   totalArchivesAvailable: number;
   completedCourseIds: string[];
   completedEndgameIds: string[];
+}
+
+export type SnapshotScope = "all" | "90d" | "30d";
+
+export interface SnapshotMeta {
+  username: string;
+  version: number;
+  updatedAt: number;
+  syncedMonths: string[];
+  totalArchivesAvailable: number;
+  latestEndTime: number;
+  counts: { all: number; "90d": number; "30d": number };
+  analyzedCounts: { all: number; "90d": number; "30d": number };
+  profile?: ChessComProfile;
+  stats?: ChessComStats;
+  source?: "blob" | "bundled";
+  files?: { all: string; "90d": string; "30d": string };
+}
+
+export interface SnapshotFilePayload {
+  username: string;
+  scope: SnapshotScope;
+  version: number;
+  updatedAt: number;
+  syncedMonths: string[];
+  totalArchivesAvailable: number;
+  profile?: ChessComProfile;
+  stats?: ChessComStats;
+  games: StoredGame[];
 }

@@ -1,0 +1,163 @@
+{
+  "username": "ssaabbbbii",
+  "version": 1,
+  "updatedAt": 1798817594679,
+  "syncedMonths": [
+    "2022/07",
+    "2022/08",
+    "2022/09",
+    "2022/10",
+    "2022/11",
+    "2022/12",
+    "2023/01",
+    "2023/02",
+    "2023/03",
+    "2023/04",
+    "2023/05",
+    "2023/06",
+    "2023/07",
+    "2023/08",
+    "2023/09",
+    "2023/10",
+    "2024/03",
+    "2024/04",
+    "2024/05",
+    "2024/07",
+    "2024/08",
+    "2024/09",
+    "2024/10",
+    "2024/11",
+    "2024/12",
+    "2025/01",
+    "2025/02",
+    "2025/03",
+    "2025/04",
+    "2025/05",
+    "2025/06",
+    "2025/07",
+    "2025/08",
+    "2025/09",
+    "2025/12",
+    "2026/01",
+    "2026/02",
+    "2026/03",
+    "2026/04",
+    "2026/05",
+    "2026/06",
+    "2026/07",
+    "2026/10",
+    "2026/11",
+    "2026/12"
+  ],
+  "totalArchivesAvailable": 45,
+  "latestEndTime": 1798707230,
+  "counts": {
+    "all": 4553,
+    "90d": 724,
+    "30d": 369
+  },
+  "analyzedCounts": {
+    "all": 4553,
+    "90d": 724,
+    "30d": 369
+  },
+  "profile": {
+    "player_id": 191484499,
+    "@id": "https://api.chess.com/pub/player/ssaabbbbii",
+    "url": "https://www.chess.com/member/ssaabbbbii",
+    "username": "ssaabbbbii",
+    "followers": 10,
+    "country": "https://api.chess.com/pub/country/IN",
+    "last_online": 1798707242,
+    "joined": 1659031864,
+    "status": "premium",
+    "is_streamer": false,
+    "verified": false,
+    "league": "Legend",
+    "streaming_platforms": []
+  },
+  "stats": {
+    "chess_daily": {
+      "last": {
+        "rating": 604,
+        "date": 1670814332,
+        "rd": 259
+      },
+      "best": {
+        "rating": 604,
+        "date": 1670814332,
+        "game": "https://www.chess.com/game/daily/421844097"
+      },
+      "record": {
+        "win": 2,
+        "loss": 0,
+        "draw": 0,
+        "time_per_move": 50781,
+        "timeout_percent": 0
+      }
+    },
+    "chess_rapid": {
+      "last": {
+        "rating": 1109,
+        "date": 1797927351,
+        "rd": 45
+      },
+      "best": {
+        "rating": 1110,
+        "date": 1797924963,
+        "game": "https://www.chess.com/game/live/108333576233"
+      },
+      "record": {
+        "win": 1155,
+        "loss": 1119,
+        "draw": 69
+      }
+    },
+    "chess_bullet": {
+      "last": {
+        "rating": 830,
+        "date": 1663975659,
+        "rd": 134
+      },
+      "best": {
+        "rating": 1125,
+        "date": 1659190429,
+        "game": "https://www.chess.com/game/live/52929078699"
+      },
+      "record": {
+        "win": 1,
+        "loss": 5,
+        "draw": 0
+      }
+    },
+    "chess_blitz": {
+      "last": {
+        "rating": 768,
+        "date": 1798707230,
+        "rd": 22
+      },
+      "best": {
+        "rating": 1064,
+        "date": 1659039611,
+        "game": "https://www.chess.com/game/live/104625592731"
+      },
+      "record": {
+        "win": 1000,
+        "loss": 1135,
+        "draw": 46
+      }
+    },
+    "fide": 0,
+    "tactics": {
+      "highest": {
+        "rating": 1774,
+        "date": 1769377098
+      },
+      "lowest": {
+        "rating": 1461,
+        "date": 1794857594
+      }
+    },
+    "puzzle_rush": {}
+  }
+}

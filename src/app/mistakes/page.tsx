@@ -25,9 +25,11 @@ import {
   mineTacticalMotifs,
   type PersonalMistakeInstance,
 } from "@/lib/chess/patternMiner";
+import { formatEvalDropLabel, formatPeakEvalLabel } from "@/lib/chess/classifier";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
 import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
+import { pickGames } from "@/lib/storage/pickGames";
 
 type MistakeView = "practice" | "motifs" | "habits";
 type PracticeFocus = "unsolved" | "opening" | "severe" | "all";
@@ -76,7 +78,7 @@ function MistakePatternsContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const { setContextState, askAi } = useChessAi();
-  const { username: activeUser, scanState, dataVersion, startScan } = useSyncAndScan();
+  const { username: activeUser, memoryGames, scanState, dataVersion, startScan } = useSyncAndScan();
 
   const paramView = searchParams.get("view");
   const paramMotif = searchParams.get("motif") || "all";
@@ -107,20 +109,25 @@ function MistakePatternsContent() {
     setDaily(loadTodayProgress());
   }, []);
 
-  const loadData = useCallback(async (explicitUser?: string) => {
-    await ensureSeeded();
-    const s = await db.settings.get("singleton");
-    const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
-    setUsername(u);
+  const loadData = useCallback(
+    async (explicitUser?: string) => {
+      await ensureSeeded().catch(() => {});
+      const s = await db.settings.get("singleton").catch(() => undefined);
+      const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
+      setUsername(u);
 
-    const [userGames, storedBlunders] = await Promise.all([
-      db.games.where("username").equals(u).reverse().sortBy("endTime"),
-      db.personalBlunders.toArray(),
-    ]);
+      const [dbGames, storedBlunders] = await Promise.all([
+        db.games.where("username").equals(u).reverse().sortBy("endTime").catch(() => [] as StoredGame[]),
+        db.personalBlunders.toArray().catch(() => [] as PersonalBlunderPuzzle[]),
+      ]);
 
-    setGames(userGames);
-    setBlunders(storedBlunders);
-  }, []);
+      setGames(
+        pickGames(dbGames, memoryGames, u)
+      );
+      setBlunders(storedBlunders);
+    },
+    [memoryGames]
+  );
 
   useEffect(() => {
     loadData(activeUser);
@@ -603,7 +610,10 @@ function MistakePatternsContent() {
                           <span className="font-mono text-rose-400">
                             {activeInstance.playedMoveSan}
                           </span>{" "}
-                          (-{(activeInstance.cpLoss / 100).toFixed(1)}). Find the stronger move.
+                          ({formatEvalDropLabel(activeInstance.cpLoss, {
+                            walkedIntoMate: activeInstance.walkedIntoMate,
+                            missedForcedMate: activeInstance.missedForcedMate,
+                          })}). Find the stronger move.
                         </p>
                       </div>
                       <span
@@ -680,7 +690,10 @@ function MistakePatternsContent() {
                           type="button"
                           onClick={() =>
                             askAi(
-                              `Explain this mistake from my game (${activeInstance.openingName}, Move ${activeInstance.moveNumber}, motif: ${activeInstance.motif}): I played ${activeInstance.playedMoveSan} (-${(activeInstance.cpLoss / 100).toFixed(1)} eval drop). Why is ${activeInstance.bestMoveSan} much better?`
+                              `Explain this mistake from my game (${activeInstance.openingName}, Move ${activeInstance.moveNumber}, motif: ${activeInstance.motif}): I played ${activeInstance.playedMoveSan} (${formatEvalDropLabel(activeInstance.cpLoss, {
+                                walkedIntoMate: activeInstance.walkedIntoMate,
+                                missedForcedMate: activeInstance.missedForcedMate,
+                              })} eval drop). Why is ${activeInstance.bestMoveSan} much better?`
                             )
                           }
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-300 text-xs font-medium hover:bg-emerald-500/20 cursor-pointer"
@@ -797,7 +810,10 @@ function MistakePatternsContent() {
                               </div>
                             </div>
                             <span className="font-mono font-semibold text-rose-400 tabular-nums shrink-0">
-                              -{(inst.cpLoss / 100).toFixed(1)}
+                              {formatEvalDropLabel(inst.cpLoss, {
+                                walkedIntoMate: inst.walkedIntoMate,
+                                missedForcedMate: inst.missedForcedMate,
+                              })}
                             </span>
                           </button>
                         );
@@ -830,7 +846,7 @@ function MistakePatternsContent() {
         </>
       )}
 
-      {/* VIEW 2: TACTICAL MOTIFS (DEEP BREAKDOWN) */}
+      {/* VIEW 2: TACTICAL MOTIFS (DEEP BREAKDOWN — BIDIRECTIONAL + TAGS) */}
       {view === "motifs" && (
         <section className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {motifData.buckets.length === 0 ? (
@@ -848,7 +864,6 @@ function MistakePatternsContent() {
             </div>
           ) : (
             motifData.buckets.map((b) => {
-              const solvePct = b.count ? Math.round((b.solvedCount / b.count) * 100) : 0;
               return (
                 <div
                   key={b.motif}
@@ -859,11 +874,26 @@ function MistakePatternsContent() {
                     <div className="flex items-start justify-between gap-2">
                       <h2 className="text-sm font-semibold">{b.motif}</h2>
                       <span className="text-xs font-mono text-rose-400 tabular-nums shrink-0">
-                        -{(b.avgCpLoss / 100).toFixed(1)}
+                        {formatEvalDropLabel(b.avgCpLoss)}
                       </span>
                     </div>
                     <div className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
-                      {b.count} mistakes · {b.sharePct}% of total · {b.solvedCount} practiced
+                      {b.perGame.toFixed(2)} / game · {b.sharePct}% of errors · {b.solvedPct}% practiced
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {b.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-2 py-0.5 rounded-md text-[10px] font-medium border"
+                          style={{
+                            borderColor: "var(--border)",
+                            backgroundColor: "var(--surface-2)",
+                            color: "var(--muted)",
+                          }}
+                        >
+                          {tag}
+                        </span>
+                      ))}
                     </div>
                     <div
                       className="h-1.5 rounded-full overflow-hidden"
@@ -871,7 +901,7 @@ function MistakePatternsContent() {
                     >
                       <div
                         className="h-full bg-emerald-500 rounded-full"
-                        style={{ width: `${solvePct}%` }}
+                        style={{ width: `${b.solvedPct}%` }}
                       />
                     </div>
                   </div>
@@ -890,7 +920,7 @@ function MistakePatternsContent() {
         </section>
       )}
 
-      {/* VIEW 3: BEHAVIORAL HABITS (SECONDARY) */}
+      {/* VIEW 3: BEHAVIORAL HABITS (BIDIRECTIONAL % OF LOSSES) */}
       {view === "habits" && (
         <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* 1. Thrown Wins */}
@@ -900,10 +930,9 @@ function MistakePatternsContent() {
           >
             <div className="flex items-start justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold">Thrown Wins (+3.0 / +5.0 → Lost)</h2>
+                <h2 className="text-sm font-semibold">Thrown Wins (+3.0+ → Lost)</h2>
                 <p className="text-xs mt-0.5 tabular-nums" style={{ color: "var(--muted)" }}>
-                  {habits.thrownWins.length} games (
-                  {Math.round((habits.thrownWins.length / totalLosses) * 100)}% of losses)
+                  {Math.round((habits.thrownWins.length / totalLosses) * 100)}% of losses
                 </p>
               </div>
               <Link
@@ -931,7 +960,7 @@ function MistakePatternsContent() {
                       vs {game.opponentName} · {game.ecoName}
                     </span>
                     <span className="font-mono text-rose-400 tabular-nums shrink-0">
-                      +{(maxUserEvalCp / 100).toFixed(1)} → Lost
+                      {formatPeakEvalLabel(maxUserEvalCp)} → Lost
                     </span>
                   </Link>
                 ))}
@@ -947,8 +976,7 @@ function MistakePatternsContent() {
             <div>
               <h2 className="text-sm font-semibold">Time-Trouble Losses (&lt; 20s left)</h2>
               <p className="text-xs mt-0.5 tabular-nums" style={{ color: "var(--muted)" }}>
-                {habits.timeTroubleGames.length} losses (
-                {Math.round((habits.timeTroubleGames.length / totalLosses) * 100)}% of losses)
+                {Math.round((habits.timeTroubleGames.length / totalLosses) * 100)}% of losses
               </p>
             </div>
 
@@ -965,7 +993,7 @@ function MistakePatternsContent() {
                       <div className="flex items-center justify-between">
                         <span className="capitalize font-medium">{tc}</span>
                         <span className="tabular-nums" style={{ color: "var(--muted)" }}>
-                          {stat.timeTrouble} / {stat.losses} losses ({pct}%)
+                          {pct}% of {tc} losses
                         </span>
                       </div>
                       <div
@@ -1005,7 +1033,7 @@ function MistakePatternsContent() {
                     <div className="flex justify-between">
                       <span>{p.label}</span>
                       <span className="tabular-nums" style={{ color: "var(--muted)" }}>
-                        {p.count} ({pct}%)
+                        {pct}% of errors
                       </span>
                     </div>
                     <div
@@ -1031,14 +1059,28 @@ function MistakePatternsContent() {
                 <div className="text-lg font-semibold mt-0.5">
                   {habits.colorSplit.white.winRate}%
                 </div>
-                <div style={{ color: "var(--muted)" }}>{habits.colorSplit.white.games} games</div>
+                <div style={{ color: "var(--muted)" }}>
+                  {Math.round(
+                    (habits.colorSplit.white.games /
+                      Math.max(1, habits.colorSplit.white.games + habits.colorSplit.black.games)) *
+                      100
+                  )}
+                  % of games
+                </div>
               </div>
               <div>
                 <div style={{ color: "var(--muted)" }}>Black Win Score</div>
                 <div className="text-lg font-semibold mt-0.5">
                   {habits.colorSplit.black.winRate}%
                 </div>
-                <div style={{ color: "var(--muted)" }}>{habits.colorSplit.black.games} games</div>
+                <div style={{ color: "var(--muted)" }}>
+                  {Math.round(
+                    (habits.colorSplit.black.games /
+                      Math.max(1, habits.colorSplit.white.games + habits.colorSplit.black.games)) *
+                      100
+                  )}
+                  % of games
+                </div>
               </div>
             </div>
           </div>
@@ -1056,7 +1098,12 @@ function MistakePatternsContent() {
                 style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
               >
                 <div style={{ color: "var(--muted)" }}>Quick Losses (≤ 20m)</div>
-                <div className="text-xl font-semibold mt-1">{habits.quickLossGames.length}</div>
+                <div className="text-xl font-semibold mt-1">
+                  {Math.round((habits.quickLossGames.length / totalLosses) * 100)}%
+                </div>
+                <div className="text-[11px] mt-0.5" style={{ color: "var(--muted)" }}>
+                  of losses
+                </div>
                 <Link
                   href="/games?filter=quick-losses"
                   className="text-[11px] text-emerald-400 hover:underline mt-1 inline-block"
@@ -1069,9 +1116,11 @@ function MistakePatternsContent() {
                 style={{ backgroundColor: "var(--surface-2)", borderColor: "var(--border)" }}
               >
                 <div style={{ color: "var(--muted)" }}>Back-to-Back Tilt Losses</div>
-                <div className="text-xl font-semibold mt-1">{habits.tiltLossCount}</div>
+                <div className="text-xl font-semibold mt-1">
+                  {Math.round((habits.tiltLossCount / totalLosses) * 100)}%
+                </div>
                 <div className="text-[11px] mt-1" style={{ color: "var(--muted)" }}>
-                  Within 6 min of a prior loss
+                  of losses (≤ 6m gap)
                 </div>
               </div>
             </div>

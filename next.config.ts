@@ -9,6 +9,9 @@ const nextConfig: NextConfig = {
       },
     ],
   },
+  outputFileTracingIncludes: {
+    "/api/snapshot": ["./public/data/ssaabbbbii/**/*"],
+  },
 };
 
 export default nextConfig;

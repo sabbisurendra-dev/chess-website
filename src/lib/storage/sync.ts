@@ -315,12 +315,19 @@ export async function syncChessComGames(params: {
       );
       const merged = mapped.map((m) => {
         const prev = existingById.get(m.id);
-        if (prev && (prev.analyzed || prev.openingScanned || prev.openingReviewMoves?.length)) {
+        if (
+          prev &&
+          (prev.analyzed ||
+            prev.openingScanned ||
+            prev.studyMistakes !== undefined ||
+            prev.openingReviewMoves?.length)
+        ) {
           return {
             ...m,
             analyzed: prev.analyzed,
             openingScanned: prev.openingScanned,
             openingReviewMoves: prev.openingReviewMoves,
+            studyMistakes: prev.studyMistakes,
             reviewDepth: prev.reviewDepth,
             whiteAccuracy: prev.whiteAccuracy,
             blackAccuracy: prev.blackAccuracy,

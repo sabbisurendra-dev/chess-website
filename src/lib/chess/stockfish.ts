@@ -8,10 +8,12 @@ import type {
   StoredGame,
 } from "@/types/chess";
 import {
+  clampEvalCp,
   classifyMove,
   computeAccuracyFromWinDrops,
   estimateGameElo,
   mateToCp,
+  STUDY_DROP_THRESHOLD_CP,
 } from "./classifier";
 import { classifyBlunderMotif, generateCoachExplanation } from "./coach";
 import { isStandardBookPosition } from "./ecoBook";
@@ -573,6 +575,7 @@ export async function analyzeGameWithStockfish(
   reviewDepth: number;
   counts: NonNullable<StoredGame["counts"]>;
   extractedBlunders: PersonalBlunderPuzzle[];
+  studyMistakes: AnalyzedPly[];
 }> {
   const depth = options?.depth ?? 14;
   const defaultMultiPv = options?.multiPv ?? (depth >= 12 ? 2 : 1);
@@ -644,6 +647,7 @@ export async function analyzeGameWithStockfish(
   });
 
   const plies: AnalyzedPly[] = [];
+  const studyMistakes: AnalyzedPly[] = [];
   const whiteWinDrops: number[] = [];
   const blackWinDrops: number[] = [];
   const counts: NonNullable<StoredGame["counts"]> = {
@@ -675,8 +679,8 @@ export async function analyzeGameWithStockfish(
     const evalAfterCp = afterEval?.lines[0]?.cpWhite ?? evalBeforeCp;
     const mateAfter = afterEval?.lines[0]?.mateWhite ?? null;
 
-    // Track user eval extremes (from user's POV)
-    const afterUserPov = game.userColor === "white" ? evalAfterCp : -evalAfterCp;
+    // Track user eval extremes clamped to ±10.0 pawns (from user's POV)
+    const afterUserPov = clampEvalCp(game.userColor === "white" ? evalAfterCp : -evalAfterCp);
     if (afterUserPov > maxUserEvalCp) maxUserEvalCp = afterUserPov;
     if (afterUserPov < minUserEvalCp) minUserEvalCp = afterUserPov;
 
@@ -761,7 +765,7 @@ export async function analyzeGameWithStockfish(
       repertoireDeviation,
     });
 
-    plies.push({
+    const analyzedPly: AnalyzedPly = {
       ply: step.ply,
       moveSan: step.moveSan,
       moveUci: step.moveUci,
@@ -790,16 +794,28 @@ export async function analyzeGameWithStockfish(
       isForced: step.isForced,
       clockRemainingSec: step.clockRemainingSec,
       phase,
-    });
+    };
 
-    // Extract user mistakes/blunders/misses into Personal Tactics Bank!
+    plies.push(analyzedPly);
+
+    // Unified -1.5+ study threshold: retain only actionable user mistakes in studyMistakes & tactics bank
     if (
       step.moverColor === game.userColor &&
-      (classification === "blunder" || classification === "mistake" || classification === "miss") &&
       bestMoveUci &&
       bestMoveUci !== step.moveUci &&
-      cpLoss >= 140
+      cpLoss >= STUDY_DROP_THRESHOLD_CP
     ) {
+      const motif = classifyBlunderMotif({
+        fenBefore: step.fenBefore,
+        fenAfter: step.fenAfter,
+        moveUci: step.moveUci,
+        bestMoveUci,
+        pvSan,
+        refutationPvSan,
+        moverColor: step.moverColor,
+        phase,
+      });
+      studyMistakes.push({ ...analyzedPly, motif });
       extractedBlunders.push({
         id: `${game.id}-ply-${step.ply}`,
         gameId: game.id,
@@ -812,16 +828,7 @@ export async function analyzeGameWithStockfish(
         playedMoveSan: step.moveSan,
         pvSan,
         cpLoss,
-        motif: classifyBlunderMotif({
-          fenBefore: step.fenBefore,
-          fenAfter: step.fenAfter,
-          moveUci: step.moveUci,
-          bestMoveUci,
-          pvSan,
-          refutationPvSan,
-          moverColor: step.moverColor,
-          phase,
-        }),
+        motif,
         openingName: game.ecoName,
         coachExplanation: coach.shortSummary,
         solvedCount: 0,
@@ -844,11 +851,12 @@ export async function analyzeGameWithStockfish(
     userAccuracy,
     estimatedWhiteElo: estimateGameElo(whiteAccuracy, whiteOppRating),
     estimatedBlackElo: estimateGameElo(blackAccuracy, blackOppRating),
-    maxUserEvalCp: maxUserEvalCp === -10000 ? 0 : maxUserEvalCp,
-    minUserEvalCp: minUserEvalCp === 10000 ? 0 : minUserEvalCp,
+    maxUserEvalCp: maxUserEvalCp === -10000 ? 0 : clampEvalCp(maxUserEvalCp),
+    minUserEvalCp: minUserEvalCp === 10000 ? 0 : clampEvalCp(minUserEvalCp),
     reviewDepth: depth,
     counts,
     extractedBlunders,
+    studyMistakes,
   };
 }
 
@@ -1035,7 +1043,7 @@ export async function scanOpeningMovesWithStockfish(
       step.moverColor === game.userColor &&
       bestMoveUci &&
       bestMoveUci !== step.moveUci &&
-      cpLoss >= 150
+      cpLoss >= STUDY_DROP_THRESHOLD_CP
     ) {
       extractedOpeningBlunders.push({
         id: `${game.id}-ply-${step.ply}`,

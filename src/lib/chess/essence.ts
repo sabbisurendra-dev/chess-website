@@ -5,6 +5,7 @@ import {
   detectOpeningEvalDrops,
   mineTacticalMotifs,
 } from "./patternMiner";
+import { formatEvalDropLabel, formatPeakEvalLabel, STUDY_DROP_THRESHOLD_CP } from "./classifier";
 import type { ChessAiContextState } from "./aiAgent";
 
 export interface ConsolidatedEssenceMeta {
@@ -23,15 +24,15 @@ export async function buildConsolidatedChessEssence(
   usernameInput: string,
   ctx: ChessAiContextState
 ): Promise<{ text: string; meta: ConsolidatedEssenceMeta }> {
-  await ensureSeeded();
+  await ensureSeeded().catch(() => {});
   const username = (usernameInput || ctx.username || "ssaabbbbii").trim().toLowerCase();
 
   const [games, families, openings, nodes, blunders] = await Promise.all([
-    db.games.where("username").equals(username).reverse().sortBy("endTime"),
-    db.families.toArray(),
-    db.openings.toArray(),
-    db.nodes.toArray(),
-    db.personalBlunders.toArray(),
+    db.games.where("username").equals(username).reverse().sortBy("endTime").catch(() => []),
+    db.families.toArray().catch(() => []),
+    db.openings.toArray().catch(() => []),
+    db.nodes.toArray().catch(() => []),
+    db.personalBlunders.toArray().catch(() => []),
   ]);
 
   const nodesMap = new Map(nodes.map((n) => [n.normFen, n]));
@@ -39,7 +40,7 @@ export async function buildConsolidatedChessEssence(
   const freqs = computeOpeningFrequencies(games, families, openings);
   const allOpeningDrops = detectOpeningEvalDrops(games, nodesMap, {
     maxMove: 10,
-    minDropCp: 150,
+    minDropCp: STUDY_DROP_THRESHOLD_CP,
     families,
     openings,
   });
@@ -48,7 +49,7 @@ export async function buildConsolidatedChessEssence(
   const lines: string[] = [];
   lines.push(`PLAYER PROFILE: @${username}`);
   lines.push(
-    `ARCHIVE: ${report.totalGames} games loaded | ${report.scannedGamesCount} full-game Stockfish scanned | ${report.openingScannedCount} moves 1-10 scanned`
+    `ARCHIVE: ${report.totalGames} games loaded | ${report.scannedGamesCount} analyzed | ${report.openingScannedCount} moves 1-10 scanned | ${report.openingDropGameRatePct}% games have a -1.5+ opening drop`
   );
   lines.push(
     `SCORE: Overall ${report.overallWinRate}% | White ${report.habits.colorSplit.white.winRate}% (${report.habits.colorSplit.white.games}g) | Black ${report.habits.colorSplit.black.winRate}% (${report.habits.colorSplit.black.games}g)`
@@ -62,16 +63,16 @@ export async function buildConsolidatedChessEssence(
   }
 
   if (report.strengths.length > 0) {
-    lines.push("\nSTRENGTHS (frequency-weighted):");
+    lines.push("\nSTRENGTHS (bidirectional macro metrics + tags):");
     for (const s of report.strengths) {
-      lines.push(`- ${s.title} (${s.metric}): ${s.detail}`);
+      lines.push(`- ${s.title} (${s.metric}) [${s.tags.join(", ")}]: ${s.detail}`);
     }
   }
 
   if (report.weaknesses.length > 0) {
-    lines.push("\nWEAKNESSES (frequency-weighted):");
+    lines.push("\nWEAKNESSES (bidirectional macro metrics + tags):");
     for (const w of report.weaknesses) {
-      lines.push(`- ${w.title} (${w.metric}): ${w.detail}`);
+      lines.push(`- ${w.title} (${w.metric}) [${w.tags.join(", ")}]: ${w.detail}`);
     }
   }
 
@@ -84,14 +85,11 @@ export async function buildConsolidatedChessEssence(
     }
   }
 
-  if (allOpeningDrops.length > 0) {
-    lines.push("\nTOP MOVE 1-10 OPENING LEAKS (-1.5+ eval drop, top 12):");
-    for (const d of allOpeningDrops.slice(0, 12)) {
-      const devLabel = d.isRepertoireDeviation
-        ? `DEVIATED from prep (${d.expectedPrepMoves.join("/")})`
-        : "unprepped trap";
+  if (report.topOpeningLeakGroups.length > 0) {
+    lines.push("\nTOP MOVE 1-10 OPENING LEAK GROUPS (-1.5+ drop rate):");
+    for (const grp of report.topOpeningLeakGroups) {
       lines.push(
-        `- ${d.openingName} [${d.userColor}] Move ${d.moveNumber}: played ${d.playedMoveSan} (${d.occurrences}x, avg -${(d.avgDropCp / 100).toFixed(1)} eval) instead of ${d.bestMoveSan} | ${devLabel} | motif: ${d.motif}`
+        `- ${grp.openingName} [${grp.userColor}]: ${grp.dropRatePct}% drop rate | avg ${formatEvalDropLabel(grp.avgDropCp)} | tags: ${grp.tags.join(", ")}`
       );
     }
   } else {
@@ -101,33 +99,39 @@ export async function buildConsolidatedChessEssence(
   }
 
   if (motifData.buckets.length > 0) {
-    lines.push("\nTACTICAL MOTIF BREAKDOWN (all scanned mistakes):");
+    lines.push("\nTACTICAL MOTIF BREAKDOWN (bidirectional rates, -1.5+ threshold):");
     for (const m of motifData.buckets) {
       lines.push(
-        `- ${m.motif}: ${m.count} (${m.sharePct}% share, avg -${(m.avgCpLoss / 100).toFixed(1)} eval drop, ${m.solvedCount} drilled)`
+        `- ${m.motif}: ${m.perGame.toFixed(2)}/game (${m.sharePct}% share, ${m.affectedGamesPct}% of games, avg ${formatEvalDropLabel(m.avgCpLoss)}, ${m.solvedPct}% drilled) [${m.tags.join(", ")}]`
       );
     }
   }
 
-  lines.push("\nBEHAVIORAL HABITS:");
+  lines.push("\nBEHAVIORAL HABITS (% of losses):");
   lines.push(
-    `- Thrown Wins (+3/+5 -> Lost): ${report.habits.thrownWins.length} games` +
+    `- Thrown Wins (+3.0 -> Lost): ${report.habitRates.thrownWinsPctOfLosses}% of analyzed losses` +
       (report.habits.thrownWins.length > 0
-        ? ` (top: ${report.habits.thrownWins
+        ? ` (samples: ${report.habits.thrownWins
             .slice(0, 3)
-            .map((t) => `vs ${t.game.opponentName} +${(t.maxUserEvalCp / 100).toFixed(1)}->L in ${t.game.ecoName}`)
+            .map((t) => `vs ${t.game.opponentName} ${formatPeakEvalLabel(t.maxUserEvalCp)}->L in ${t.game.ecoName}`)
             .join("; ")})`
         : "")
   );
-  lines.push(`- Time-Trouble Losses (<20s left): ${report.habits.timeTroubleGames.length}`);
-  lines.push(`- Quick Losses (<=20 moves): ${report.habits.quickLossGames.length}`);
-  lines.push(`- Back-to-back Tilt Losses (<=6m gap): ${report.habits.tiltLossCount}`);
+  lines.push(`- Time-Trouble Losses (<20s left): ${report.habitRates.timeTroublePctOfLosses}% of losses`);
+  lines.push(`- Quick Losses (<=20 moves): ${report.habitRates.quickLossesPctOfLosses}% of losses`);
+  lines.push(`- Back-to-back Tilt Losses (<=6m gap): ${report.habitRates.tiltLossesPctOfLosses}% of losses`);
+  const phaseTotal = Math.max(
+    1,
+    report.habits.phaseMistakes.opening +
+      report.habits.phaseMistakes.middlegame +
+      report.habits.phaseMistakes.endgame
+  );
   lines.push(
-    `- Phase Mistakes: Opening (1-10): ${report.habits.phaseMistakes.opening}, Middlegame: ${report.habits.phaseMistakes.middlegame}, Endgame: ${report.habits.phaseMistakes.endgame}`
+    `- Phase Error Share: Opening (1-10): ${Math.round((report.habits.phaseMistakes.opening / phaseTotal) * 100)}%, Middlegame: ${Math.round((report.habits.phaseMistakes.middlegame / phaseTotal) * 100)}%, Endgame: ${Math.round((report.habits.phaseMistakes.endgame / phaseTotal) * 100)}%`
   );
   if (report.habits.longGameStats.games > 0) {
     lines.push(
-      `- Long Games (40+ moves): ${report.habits.longGameStats.winRate}% across ${report.habits.longGameStats.games} games`
+      `- Long Games (40+ moves): ${report.habits.longGameStats.winRate}% score across ${Math.round((report.habits.longGameStats.games / Math.max(1, report.totalGames)) * 100)}% of games`
     );
   }
 
@@ -146,7 +150,7 @@ export async function buildConsolidatedChessEssence(
   if (ctx.activeAnalyzedPly) {
     const p = ctx.activeAnalyzedPly;
     lines.push(
-      `Active Move #${Math.ceil(p.ply / 2)}: played ${p.moveSan} (${p.classification}, -${(p.cpLoss / 100).toFixed(1)} eval) | best move: ${p.bestMoveSan}` +
+      `Active Move #${Math.ceil(p.ply / 2)}: played ${p.moveSan} (${p.classification}, ${formatEvalDropLabel(p.cpLoss)} eval) | best move: ${p.bestMoveSan}` +
         (p.pvSan?.length ? ` | best line: ${p.pvSan.slice(0, 5).join(" ")}` : "") +
         (p.refutationPvSan?.length ? ` | refutation: ${p.refutationPvSan.slice(0, 4).join(" ")}` : "") +
         (p.shortSummary ? ` | summary: ${p.shortSummary}` : "")

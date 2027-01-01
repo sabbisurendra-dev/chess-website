@@ -12,6 +12,7 @@ import type {
 } from "@/types/chess";
 import { db, ensureSeeded } from "@/lib/storage/db";
 import { buildScoutingReport } from "@/lib/chess/patternMiner";
+import { formatEvalDropLabel } from "@/lib/chess/classifier";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
 import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
 
@@ -19,8 +20,9 @@ function ScoutingReportContent() {
   const { setContextState } = useChessAi();
   const {
     username,
-    syncedMonthsCount,
-    totalArchivesAvailable,
+    initialized,
+    snapshotLoading,
+    memoryGames,
     syncState,
     scanState,
     dataVersion,
@@ -36,26 +38,35 @@ function ScoutingReportContent() {
   const [timeframe, setTimeframe] = useState<"all" | "90d" | "30d">("all");
   const [formatFilter, setFormatFilter] = useState<string>("all");
 
-  const loadLocal = useCallback(async (explicitUser?: string) => {
-    await ensureSeeded();
-    const s = await db.settings.get("singleton");
-    const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
+  const loadLocal = useCallback(
+    async (explicitUser?: string) => {
+      await ensureSeeded().catch(() => {});
+      const s = await db.settings.get("singleton").catch(() => undefined);
+      const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
 
-    const [userGames, fams, ops, nodes, bls] = await Promise.all([
-      db.games.where("username").equals(u).reverse().sortBy("endTime"),
-      db.families.toArray(),
-      db.openings.toArray(),
-      db.nodes.toArray(),
-      db.personalBlunders.toArray(),
-    ]);
+      const [userGames, fams, ops, nodes, bls] = await Promise.all([
+        db.games.where("username").equals(u).reverse().sortBy("endTime").catch(() => [] as StoredGame[]),
+        db.families.toArray().catch(() => [] as PatternFamily[]),
+        db.openings.toArray().catch(() => [] as OpeningSummary[]),
+        db.nodes.toArray().catch(() => [] as RepertoireNode[]),
+        db.personalBlunders.toArray().catch(() => [] as PersonalBlunderPuzzle[]),
+      ]);
 
-    setGames(userGames);
-    setFamilies(fams);
-    setOpenings(ops);
-    setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
-    setBlunders(bls);
-    setLoading(false);
-  }, []);
+      const resolvedGames =
+        (() => {
+          const mem = memoryGames.filter((g) => g.username.toLowerCase() === u);
+          return mem.length > userGames.length ? mem : userGames;
+        })();
+
+      setGames(resolvedGames);
+      setFamilies(fams);
+      setOpenings(ops);
+      setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
+      setBlunders(bls);
+      setLoading(false);
+    },
+    [memoryGames]
+  );
 
   useEffect(() => {
     loadLocal(username);
@@ -84,9 +95,14 @@ function ScoutingReportContent() {
     });
   }, [username, setContextState]);
 
+  const effectiveGames = useMemo(
+    () => (games.length > 0 ? games : memoryGames.filter((g) => g.username.toLowerCase() === username)),
+    [games, memoryGames, username]
+  );
+
   const formatOptions = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const g of games) {
+    for (const g of effectiveGames) {
       if (g.timeClass === "rapid" || g.timeClass === "blitz" || g.timeClass === "bullet" || g.timeClass === "daily") {
         counts[g.timeClass] = (counts[g.timeClass] || 0) + 1;
       }
@@ -110,17 +126,17 @@ function ScoutingReportContent() {
       ];
     }
     return [{ id: "all", label: "All" }, ...sorted];
-  }, [games]);
+  }, [effectiveGames]);
 
   const filteredGames = useMemo(() => {
     const nowSec = Math.floor(Date.now() / 1000);
     const windowSec = timeframe === "30d" ? 30 * 86400 : 90 * 86400;
-    return games.filter((g) => {
+    return effectiveGames.filter((g) => {
       if (timeframe !== "all" && nowSec - g.endTime > windowSec) return false;
       if (formatFilter !== "all" && g.timeClass !== formatFilter) return false;
       return true;
     });
-  }, [games, timeframe, formatFilter]);
+  }, [effectiveGames, timeframe, formatFilter]);
 
   const report = useMemo(
     () => buildScoutingReport(filteredGames, families, openings, nodesMap, blunders),
@@ -128,20 +144,25 @@ function ScoutingReportContent() {
   );
 
   const unanalyzedAllCount = useMemo(
-    () => games.filter((g) => !g.analyzed).length,
-    [games]
+    () => effectiveGames.filter((g) => !g.analyzed).length,
+    [effectiveGames]
   );
 
   const unanalyzed3mCount = useMemo(() => {
     const cutoffSec = Math.floor(Date.now() / 1000) - 90 * 86400;
-    return games.filter((g) => !g.analyzed && g.endTime >= cutoffSec).length;
-  }, [games]);
+    return effectiveGames.filter((g) => !g.analyzed && g.endTime >= cutoffSec).length;
+  }, [effectiveGames]);
+
+  const analyzedPct = useMemo(() => {
+    if (effectiveGames.length === 0) return 0;
+    return Math.round(((effectiveGames.length - unanalyzedAllCount) / effectiveGames.length) * 100);
+  }, [effectiveGames.length, unanalyzedAllCount]);
 
   const openSyncModal = () => {
     window.dispatchEvent(new CustomEvent("chess-analyzer-open-sync"));
   };
 
-  const maxMotifCount = report.topMotifs[0]?.count || 1;
+  const maxMotifShare = report.topMotifs[0]?.sharePct || 1;
   const topMotif = report.topMotifs[0];
 
   return (
@@ -151,11 +172,7 @@ function ScoutingReportContent() {
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight">Scouting Report</h1>
           <p className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
-            @{username} · {games.length} games
-            {totalArchivesAvailable > 0
-              ? ` (${syncedMonthsCount}/${totalArchivesAvailable} months)`
-              : ""}{" "}
-            · {report.scannedGamesCount} scanned
+            @{username} · {effectiveGames.length.toLocaleString()} games · {analyzedPct}% analyzed
           </p>
         </div>
 
@@ -216,7 +233,15 @@ function ScoutingReportContent() {
                 Scanning {scanState.done + 1}/{scanState.total}
               </span>
             </span>
-          ) : games.length === 0 ? (
+          ) : snapshotLoading ? (
+            <span
+              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs"
+              style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-emerald-400 animate-spin" />
+              <span>Loading archive...</span>
+            </span>
+          ) : effectiveGames.length === 0 ? (
             <button
               type="button"
               onClick={openSyncModal}
@@ -233,7 +258,7 @@ function ScoutingReportContent() {
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
               >
                 <Cpu className="w-3.5 h-3.5" />
-                <span className="tabular-nums">Scan All Games ({unanalyzedAllCount})</span>
+                <span className="tabular-nums">Analyze New ({unanalyzedAllCount})</span>
               </button>
               {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedAllCount && (
                 <button
@@ -242,7 +267,7 @@ function ScoutingReportContent() {
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium hover:bg-white/[0.04] cursor-pointer"
                   style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
                 >
-                  <span className="tabular-nums">Last 3 Months ({unanalyzed3mCount})</span>
+                  <span className="tabular-nums">Last 90d ({unanalyzed3mCount})</span>
                 </button>
               )}
             </>
@@ -254,47 +279,52 @@ function ScoutingReportContent() {
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Sync History</span>
+              <span>Check New Games</span>
             </button>
           )}
         </div>
       </header>
 
-      {!loading && games.length === 0 ? (
+      {effectiveGames.length === 0 && (loading || !initialized || snapshotLoading || syncState) ? (
         <section
           className="rounded-xl border p-10 text-center space-y-3"
           style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
         >
-          {syncState ? (
-            <>
-              <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-emerald-500/15 mx-auto">
-                <RefreshCw className="w-4 h-4 text-emerald-400 animate-spin" />
-              </div>
-              <h2 className="text-base font-semibold">Loading your Chess.com games...</h2>
-              <p className="text-xs max-w-md mx-auto tabular-nums" style={{ color: "var(--muted)" }}>
-                {syncState.statusText}
-              </p>
-            </>
-          ) : (
-            <>
-              <h2 className="text-base font-semibold">No games loaded yet</h2>
-              <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
-                Choose &ldquo;Load Entire History&rdquo; or &ldquo;Load Last 3 Months&rdquo; above (or switch your Chess.com username) to generate your personal scouting report.
-              </p>
-              <button
-                type="button"
-                onClick={openSyncModal}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Connect Chess.com Account</span>
-              </button>
-            </>
-          )}
+          <div className="inline-flex items-center justify-center w-9 h-9 rounded-full bg-emerald-500/15 mx-auto">
+            <RefreshCw className="w-4 h-4 text-emerald-400 animate-spin" />
+          </div>
+          <h2 className="text-base font-semibold">
+            {snapshotLoading || !initialized
+              ? `Loading saved archive for @${username}...`
+              : "Loading your Chess.com games..."}
+          </h2>
+          <p className="text-xs max-w-md mx-auto tabular-nums" style={{ color: "var(--muted)" }}>
+            {snapshotLoading || !initialized
+              ? "Opening your pre-analyzed games immediately without rescanning."
+              : syncState?.statusText || "Preparing your scouting report..."}
+          </p>
+        </section>
+      ) : effectiveGames.length === 0 ? (
+        <section
+          className="rounded-xl border p-10 text-center space-y-3"
+          style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
+        >
+          <h2 className="text-base font-semibold">No games loaded yet</h2>
+          <p className="text-xs max-w-md mx-auto" style={{ color: "var(--muted)" }}>
+            Choose &ldquo;Load Entire History&rdquo; or &ldquo;Load Last 3 Months&rdquo; (or switch your Chess.com username) to generate your personal scouting report.
+          </p>
+          <button
+            type="button"
+            onClick={openSyncModal}
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Connect Chess.com Account</span>
+          </button>
         </section>
       ) : (
         <>
-          {/* Quiet 3-Metric Summary Strip */}
+          {/* Quiet 3-Metric Summary Strip (All Bidirectional Rates) */}
           <section
             className="rounded-xl border grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
@@ -321,19 +351,17 @@ function ScoutingReportContent() {
               </div>
               <div className="text-2xl font-semibold tabular-nums">
                 {report.openingScannedCount > 0
-                  ? report.totalOpeningDropsCount
+                  ? `${report.openingDropGameRatePct}% of games`
                   : scanState || syncState
                     ? "…"
                     : "—"}
               </div>
-              <div className="text-xs" style={{ color: "var(--muted)" }}>
+              <div className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
                 {report.openingScannedCount > 0
-                  ? "Positions with -1.5+ eval drop"
+                  ? `Clean openings: ${report.cleanOpeningPct}% · -1.5+ study threshold`
                   : scanState
                     ? `Auto-scanning ${scanState.done + 1}/${scanState.total}…`
-                    : syncState
-                      ? "Loading games before auto-scan…"
-                      : "Waiting for scan"}
+                    : "Waiting for scan"}
               </div>
             </Link>
 
@@ -352,11 +380,11 @@ function ScoutingReportContent() {
                     ? "Scanning…"
                     : syncState
                       ? "Loading…"
-                      : "No blunders yet"}
+                      : "No -1.5+ errors yet"}
               </div>
               <div className="text-xs tabular-nums" style={{ color: "var(--muted)" }}>
                 {topMotif
-                  ? `${topMotif.count} mistakes · avg -${(topMotif.avgCpLoss / 100).toFixed(1)}`
+                  ? `${topMotif.perGame.toFixed(2)} / game · ${topMotif.sharePct}% of errors`
                   : scanState
                     ? `Auto-scanning ${scanState.done + 1}/${scanState.total}…`
                     : "Updates automatically as games scan"}
@@ -364,7 +392,7 @@ function ScoutingReportContent() {
             </Link>
           </section>
 
-          {/* Main Centerpiece: Strengths vs Weaknesses */}
+          {/* Main Centerpiece: Macro Strengths vs Weaknesses (Bidirectional + Tags) */}
           <section
             className="rounded-xl border grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
@@ -385,14 +413,26 @@ function ScoutingReportContent() {
                   {report.strengths.map((item) => (
                     <div
                       key={item.id}
-                      className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-4"
+                      className="py-3.5 first:pt-0 last:pb-0 flex items-start justify-between gap-4"
                       style={{ borderColor: "var(--border)" }}
                     >
-                      <div className="min-w-0 space-y-0.5">
+                      <div className="min-w-0 space-y-1.5">
                         <div className="text-sm font-medium truncate">{item.title}</div>
                         <div className="text-xs" style={{ color: "var(--muted)" }}>
                           {item.detail}
                         </div>
+                        {item.tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {item.tags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="px-2 py-0.5 rounded-md text-[10px] font-medium border border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right shrink-0 space-y-0.5">
                         <div className="text-xs font-semibold text-emerald-400 tabular-nums">
@@ -421,21 +461,38 @@ function ScoutingReportContent() {
 
               {report.weaknesses.length === 0 ? (
                 <p className="text-xs py-4" style={{ color: "var(--muted)" }}>
-                  Scan all games or the last 3 months above to uncover your biggest -1.5+ opening leaks and recurring tactical blind spots.
+                  Analyze games above to uncover your biggest recurring -1.5+ patterns across openings and tactics.
                 </p>
               ) : (
                 <div className="divide-y" style={{ borderColor: "var(--border)" }}>
                   {report.weaknesses.map((item) => (
                     <div
                       key={item.id}
-                      className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-4"
+                      className="py-3.5 first:pt-0 last:pb-0 flex items-start justify-between gap-4"
                       style={{ borderColor: "var(--border)" }}
                     >
-                      <div className="min-w-0 space-y-0.5">
+                      <div className="min-w-0 space-y-1.5">
                         <div className="text-sm font-medium truncate">{item.title}</div>
                         <div className="text-xs" style={{ color: "var(--muted)" }}>
                           {item.detail}
                         </div>
+                        {item.tags.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {item.tags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="px-2 py-0.5 rounded-md text-[10px] font-medium border"
+                                style={{
+                                  borderColor: "var(--border)",
+                                  backgroundColor: "var(--surface-2)",
+                                  color: "var(--muted)",
+                                }}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                       <div className="text-right shrink-0 space-y-0.5">
                         <div className="text-xs font-semibold text-rose-400 tabular-nums">
@@ -455,7 +512,7 @@ function ScoutingReportContent() {
             </div>
           </section>
 
-          {/* Focused Deep-Dive Row: Tactical Motifs + Opening Leaks (<= Move 10) */}
+          {/* Focused Deep-Dive Row: Tactical Motifs + Macro Opening Leaks (<= Move 10) */}
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {/* Primary: Top Tactical Motifs */}
             <div
@@ -476,33 +533,21 @@ function ScoutingReportContent() {
                 <div className="py-6 text-center space-y-3">
                   <p className="text-xs" style={{ color: "var(--muted)" }}>
                     {scanState
-                      ? `Auto-scanning ${scanState.done + 1}/${scanState.total} — motifs will appear live as blunders are found.`
-                      : "No scanned blunders yet. Run a scan to group your real-game mistakes by tactical motif."}
+                      ? `Auto-scanning ${scanState.done + 1}/${scanState.total} — motifs appear live as -1.5+ errors are found.`
+                      : "No -1.5+ mistakes recorded in this window yet."}
                   </p>
                   {unanalyzedAllCount > 0 && !scanState && (
-                    <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => startScan({ scope: "all", kind: "full" })}
-                        className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium cursor-pointer tabular-nums"
-                      >
-                        Scan All Games ({unanalyzedAllCount})
-                      </button>
-                      {unanalyzed3mCount > 0 && unanalyzed3mCount < unanalyzedAllCount && (
-                        <button
-                          type="button"
-                          onClick={() => startScan({ scope: "3m", kind: "full" })}
-                          className="text-xs px-3 py-1.5 rounded-lg border hover:bg-white/[0.04] cursor-pointer tabular-nums"
-                          style={{ borderColor: "var(--border)" }}
-                        >
-                          Last 3 Months ({unanalyzed3mCount})
-                        </button>
-                      )}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => startScan({ scope: "all", kind: "full" })}
+                      className="text-xs px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium cursor-pointer tabular-nums"
+                    >
+                      Analyze New ({unanalyzedAllCount})
+                    </button>
                   )}
                 </div>
               ) : (
-                <div className="space-y-3.5">
+                <div className="space-y-4">
                   {report.topMotifs.slice(0, 4).map((m) => (
                     <Link
                       key={m.motif}
@@ -514,7 +559,7 @@ function ScoutingReportContent() {
                           {m.motif}
                         </span>
                         <span className="tabular-nums shrink-0" style={{ color: "var(--muted)" }}>
-                          {m.count} · avg -{(m.avgCpLoss / 100).toFixed(1)}
+                          {m.sharePct}% · {m.perGame.toFixed(2)}/g
                         </span>
                       </div>
                       <div
@@ -523,8 +568,30 @@ function ScoutingReportContent() {
                       >
                         <div
                           className="h-full rounded-full bg-rose-400/80 transition-all"
-                          style={{ width: `${Math.max(8, Math.round((m.count / maxMotifCount) * 100))}%` }}
+                          style={{ width: `${Math.max(8, Math.round((m.sharePct / maxMotifShare) * 100))}%` }}
                         />
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] border"
+                          style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+                        >
+                          {m.dominantPhase}
+                        </span>
+                        {m.colorLean !== "Both Colors" && (
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[10px] border"
+                            style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+                          >
+                            {m.colorLean}
+                          </span>
+                        )}
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] border"
+                          style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+                        >
+                          Avg {formatEvalDropLabel(m.avgCpLoss)}
+                        </span>
                       </div>
                     </Link>
                   ))}
@@ -532,7 +599,7 @@ function ScoutingReportContent() {
               )}
             </div>
 
-            {/* Opening Leaks (Moves 1–10, -1.5+ drop) */}
+            {/* Opening Leaks (Moves 1–10, Macro Opening-Level Rates) */}
             <div
               className="rounded-xl border p-6 space-y-4"
               style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
@@ -547,14 +614,14 @@ function ScoutingReportContent() {
                 </Link>
               </div>
 
-              {report.topOpeningDrops.length === 0 ? (
+              {report.topOpeningLeakGroups.length === 0 ? (
                 <div className="py-6 text-center space-y-2.5">
                   <p className="text-xs" style={{ color: "var(--muted)" }}>
                     {scanState
-                      ? `Auto-scanning ${scanState.done + 1}/${scanState.total} — opening drops (-1.5+) appear live here.`
+                      ? `Auto-scanning ${scanState.done + 1}/${scanState.total} — opening leak rates appear live here.`
                       : report.openingScannedCount > 0
-                        ? "No -1.5+ evaluation drops found in moves 1–10 across your scanned games."
-                        : "Waiting for automatic opening scan to detect -1.5+ eval drops before move 10."}
+                        ? "No -1.5+ evaluation drops found in moves 1–10 across this window."
+                        : "Waiting for opening scan to detect -1.5+ eval drops before move 10."}
                   </p>
                   <Link
                     href="/openings"
@@ -566,43 +633,58 @@ function ScoutingReportContent() {
                 </div>
               ) : (
                 <div className="divide-y" style={{ borderColor: "var(--border)" }}>
-                  {report.topOpeningDrops.slice(0, 4).map((leak) => {
-                    const movesParam = encodeURIComponent(leak.movesBeforeSan.join(","));
+                  {report.topOpeningLeakGroups.slice(0, 4).map((group) => {
+                    const movesParam = encodeURIComponent(group.sampleLeak.movesBeforeSan.join(","));
                     return (
                       <div
-                        key={leak.key}
-                        className="py-2.5 first:pt-0 last:pb-0 flex items-center justify-between gap-3"
+                        key={group.key}
+                        className="py-3 first:pt-0 last:pb-0 flex items-start justify-between gap-3"
                         style={{ borderColor: "var(--border)" }}
                       >
-                        <div className="min-w-0 space-y-0.5">
+                        <div className="min-w-0 space-y-1.5">
                           <div className="flex items-center gap-2 text-xs font-medium">
                             <span
                               className={`w-2.5 h-2.5 rounded-full shrink-0 border ${
-                                leak.userColor === "white"
+                                group.userColor === "white"
                                   ? "bg-stone-100 border-stone-400"
                                   : "bg-stone-900 border-stone-500"
                               }`}
-                              title={leak.userColor}
+                              title={group.userColor}
                             />
-                            <span className="truncate">{leak.openingName}</span>
+                            <span className="truncate">{group.openingName}</span>
                           </div>
-                          <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
-                            Move {leak.moveNumber} ·{" "}
-                            <span className="font-mono text-rose-400">{leak.playedMoveSan}</span>{" "}
-                            ({leak.occurrences}×) → try{" "}
-                            <span className="font-mono text-emerald-400">{leak.bestMoveSan}</span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {group.tags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="px-1.5 py-0.5 rounded text-[10px] border"
+                                style={{
+                                  borderColor: "var(--border)",
+                                  backgroundColor: "var(--surface-2)",
+                                  color: "var(--muted)",
+                                }}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] border"
+                              style={{ borderColor: "var(--border)", color: "var(--muted)" }}
+                            >
+                              Avg {formatEvalDropLabel(group.avgDropCp)}
+                            </span>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs font-semibold font-mono text-rose-400 tabular-nums">
-                            -{(leak.avgDropCp / 100).toFixed(1)}
+                        <div className="flex flex-col items-end gap-1 shrink-0">
+                          <span className="text-xs font-semibold text-rose-400 tabular-nums whitespace-nowrap">
+                            {group.dropRatePct}% drop rate
                           </span>
                           <Link
-                            href={`/openings?color=${leak.userColor}&fen=${encodeURIComponent(
-                              leak.fenBefore
+                            href={`/openings?color=${group.userColor}&fen=${encodeURIComponent(
+                              group.sampleLeak.fenBefore
                             )}&moves=${movesParam}`}
-                            className="text-xs text-emerald-400 hover:underline whitespace-nowrap"
+                            className="text-[11px] text-emerald-400 hover:underline whitespace-nowrap"
                           >
                             Fix →
                           </Link>
@@ -615,27 +697,30 @@ function ScoutingReportContent() {
             </div>
           </section>
 
-          {/* Quiet Behavioral Habits Footer Strip (Secondary) */}
+          {/* Quiet Behavioral Habits Footer Strip (Bidirectional % of Losses) */}
           <section
             className="rounded-xl border px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
             style={{ backgroundColor: "var(--surface)", borderColor: "var(--border)" }}
           >
             <div className="flex flex-wrap items-center gap-x-7 gap-y-2 text-xs tabular-nums">
+              <span className="text-[11px] uppercase tracking-wide" style={{ color: "var(--muted)" }}>
+                % of losses
+              </span>
               <div>
                 <span style={{ color: "var(--muted)" }}>Thrown Wins </span>
-                <span className="font-semibold">{report.habits.thrownWins.length}</span>
+                <span className="font-semibold">{report.habitRates.thrownWinsPctOfLosses}%</span>
               </div>
               <div>
                 <span style={{ color: "var(--muted)" }}>Time Trouble </span>
-                <span className="font-semibold">{report.habits.timeTroubleGames.length}</span>
+                <span className="font-semibold">{report.habitRates.timeTroublePctOfLosses}%</span>
               </div>
               <div>
                 <span style={{ color: "var(--muted)" }}>Quick Losses ≤20m </span>
-                <span className="font-semibold">{report.habits.quickLossGames.length}</span>
+                <span className="font-semibold">{report.habitRates.quickLossesPctOfLosses}%</span>
               </div>
               <div>
                 <span style={{ color: "var(--muted)" }}>Tilt Losses </span>
-                <span className="font-semibold">{report.habits.tiltLossCount}</span>
+                <span className="font-semibold">{report.habitRates.tiltLossesPctOfLosses}%</span>
               </div>
             </div>
             <Link

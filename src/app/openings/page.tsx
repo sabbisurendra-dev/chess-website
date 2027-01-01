@@ -36,17 +36,19 @@ import {
   buildPersonalTreeAtFen,
   computeOpeningFrequencies,
   detectOpeningEvalDrops,
+  isGameOpeningScanned,
   type OpeningEvalDropLeak,
 } from "@/lib/chess/patternMiner";
 import { parseGamePgn } from "@/lib/chess/pgn";
 import { stockfishEngine, type PositionEvalResult } from "@/lib/chess/stockfish";
-import { formatEvalLabel } from "@/lib/chess/classifier";
+import { formatEvalDropLabel, formatEvalLabel } from "@/lib/chess/classifier";
 import { downloadTextFile } from "@/lib/export/exporters";
 import { InteractiveBoard } from "@/components/chess/InteractiveBoard";
 import { QuickSavePrepModal } from "@/components/chess/QuickSavePrepModal";
 import { ModalDialog } from "@/components/layout/ModalDialog";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
 import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
+import { pickGames } from "@/lib/storage/pickGames";
 
 interface ExplorerMove {
   uci: string;
@@ -63,7 +65,7 @@ function OpeningLabContent() {
   const initialFen = searchParams.get("fen") || "";
   const initialMovesParam = searchParams.get("moves") || "";
   const { setContextState } = useChessAi();
-  const { username: activeUser, scanState, dataVersion, startScan } = useSyncAndScan();
+  const { username: activeUser, memoryGames, scanState, dataVersion, startScan } = useSyncAndScan();
 
   const [username, setUsername] = useState("ssaabbbbii");
   const [games, setGames] = useState<StoredGame[]>([]);
@@ -120,17 +122,20 @@ function OpeningLabContent() {
 
   const loadGraph = useCallback(
     async (explicitUser?: string) => {
-      await ensureSeeded();
-      const s = await db.settings.get("singleton");
+      await ensureSeeded().catch(() => {});
+      const s = await db.settings.get("singleton").catch(() => undefined);
       const u = (explicitUser || s?.chessComUsername || "ssaabbbbii").toLowerCase();
       setUsername(u);
 
-      const [fams, ops, nodes, userGames] = await Promise.all([
-        db.families.toArray(),
-        db.openings.toArray(),
-        db.nodes.toArray(),
-        db.games.where("username").equals(u).reverse().sortBy("endTime"),
+      const [fams, ops, nodes, dbGames] = await Promise.all([
+        db.families.toArray().catch(() => []),
+        db.openings.toArray().catch(() => []),
+        db.nodes.toArray().catch(() => []),
+        db.games.where("username").equals(u).reverse().sortBy("endTime").catch(() => [] as StoredGame[]),
       ]);
+
+      const userGames =
+        pickGames(dbGames, memoryGames, u);
 
       const freqs = computeOpeningFrequencies(userGames, fams, ops);
       const sortedFams = [...fams].sort(
@@ -151,7 +156,7 @@ function OpeningLabContent() {
         }
       }
     },
-    [initialFamily]
+    [initialFamily, memoryGames]
   );
 
   useEffect(() => {
@@ -235,7 +240,7 @@ function OpeningLabContent() {
   }, [colorDrops, leakFilter]);
 
   const unscannedOpeningGames = useMemo(
-    () => games.filter((g) => !g.analyzed && !g.openingScanned && !(g.openingReviewMoves?.length)),
+    () => games.filter((g) => !isGameOpeningScanned(g)),
     [games]
   );
 
@@ -245,20 +250,26 @@ function OpeningLabContent() {
   }, [unscannedOpeningGames]);
 
   const openingScannedCount = useMemo(
-    () => games.filter((g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0).length,
+    () => games.filter((g) => isGameOpeningScanned(g)).length,
     [games]
   );
 
-  // Active-color Opening Health metrics (works instantaneously even during background auto-scan!)
+  // Active-color Opening Health metrics (bidirectional percentages)
   const colorHealth = useMemo(() => {
     const colorGames = games.filter((g) => g.userColor === activeColor);
     const total = colorGames.length;
     const wins = colorGames.filter((g) => g.result === "win").length;
     const draws = colorGames.filter((g) => g.result === "draw").length;
     const winRate = total ? Math.round(((wins + draws * 0.5) / total) * 100) : 0;
-    const scanned = colorGames.filter(
-      (g) => g.analyzed || g.openingScanned || (g.openingReviewMoves?.length || 0) > 0
-    ).length;
+    const scanned = colorGames.filter((g) => isGameOpeningScanned(g)).length;
+    const scannedPct = total ? Math.round((scanned / total) * 100) : 0;
+
+    const dropGameIds = new Set<string>();
+    for (const d of colorDrops) {
+      for (const gid of d.gameIds) dropGameIds.add(gid);
+    }
+    const leakRatePct = scanned > 0 ? Math.min(100, Math.round((dropGameIds.size / scanned) * 100)) : 0;
+    const cleanOpeningPct = scanned > 0 ? Math.max(0, 100 - leakRatePct) : 0;
 
     let adheredCount = 0;
     const sampleForAdherence = colorGames.slice(0, 200);
@@ -270,8 +281,8 @@ function OpeningLabContent() {
       ? Math.round((adheredCount / sampleForAdherence.length) * 100)
       : 0;
 
-    return { total, winRate, scanned, adherencePct, leaksCount: colorDrops.length };
-  }, [games, activeColor, nodesMap, colorDrops.length]);
+    return { total, winRate, scanned, scannedPct, adherencePct, leakRatePct, cleanOpeningPct };
+  }, [games, activeColor, nodesMap, colorDrops]);
 
   const mostPlayedForColor = useMemo(
     () => frequencies.userMostPlayed.filter((o) => o.userColor === activeColor).slice(0, 4),
@@ -512,7 +523,10 @@ function OpeningLabContent() {
         leak.movesBeforeSan.length > 0 ? [...leak.movesBeforeSan, leak.bestMoveSan] : moveHistorySan;
       setQuickSaveMoves(fixMoves);
       setQuickSaveNote(
-        `Avoid ${leak.playedMoveSan} (-${(leak.avgDropCp / 100).toFixed(1)} eval drop). Play ${leak.bestMoveSan} instead.`
+        `Avoid ${leak.playedMoveSan} (${formatEvalDropLabel(leak.avgDropCp, {
+          walkedIntoMate: leak.walkedIntoMate,
+          missedForcedMate: leak.missedForcedMate,
+        })} eval drop). Play ${leak.bestMoveSan} instead.`
       );
     } else {
       setQuickSaveMoves(moveHistorySan);
@@ -759,13 +773,15 @@ function OpeningLabContent() {
         </div>
         <div className="px-5 py-3.5 space-y-0.5" style={{ borderColor: "var(--border)" }}>
           <div className="text-[11px]" style={{ color: "var(--muted)" }}>
-            Moves 1–10 Coverage
+            Clean Openings (Moves 1–10)
           </div>
           <div className="text-xl font-semibold tabular-nums">
-            {colorHealth.total > 0 ? `${colorHealth.scanned}/${colorHealth.total}` : "—"}
+            {colorHealth.scanned > 0 ? `${colorHealth.cleanOpeningPct}%` : "—"}
           </div>
           <div className="text-[11px] tabular-nums" style={{ color: "var(--muted)" }}>
-            {colorHealth.leaksCount} recurring -1.5+ leak{colorHealth.leaksCount === 1 ? "" : "s"}
+            {colorHealth.scanned > 0
+              ? `${colorHealth.leakRatePct}% leak rate (-1.5+ drop) · ${colorHealth.scannedPct}% scanned`
+              : "Waiting for moves 1–10 scan"}
           </div>
         </div>
         <div className="px-5 py-3.5 space-y-0.5" style={{ borderColor: "var(--border)" }}>
@@ -970,7 +986,10 @@ function OpeningLabContent() {
                   (green)
                 </span>
                 <span className="font-mono text-rose-400 tabular-nums">
-                  -{(activeLeak.avgDropCp / 100).toFixed(1)}
+                  {formatEvalDropLabel(activeLeak.avgDropCp, {
+                    walkedIntoMate: activeLeak.walkedIntoMate,
+                    missedForcedMate: activeLeak.missedForcedMate,
+                  })}
                 </span>
               </div>
               <p className="text-[11px]" style={{ color: "var(--muted)" }}>
@@ -1186,7 +1205,10 @@ function OpeningLabContent() {
 
                           <div className="text-right shrink-0">
                             <div className="text-sm font-semibold font-mono text-rose-400 tabular-nums">
-                              -{(leak.avgDropCp / 100).toFixed(1)}
+                              {formatEvalDropLabel(leak.avgDropCp, {
+                                walkedIntoMate: leak.walkedIntoMate,
+                                missedForcedMate: leak.missedForcedMate,
+                              })}
                             </div>
                             <div className="text-[10px]" style={{ color: "var(--muted)" }}>
                               {leak.motif}
@@ -1287,7 +1309,10 @@ function OpeningLabContent() {
                                 </span>
                                 {row.leak && (
                                   <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400 text-[10px] font-mono tabular-nums">
-                                    -{(row.leak.avgDropCp / 100).toFixed(1)}
+                                    {formatEvalDropLabel(row.leak.avgDropCp, {
+                                      walkedIntoMate: row.leak.walkedIntoMate,
+                                      missedForcedMate: row.leak.missedForcedMate,
+                                    })}
                                   </span>
                                 )}
                               </div>

@@ -74,6 +74,8 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
     gamesCount,
     syncedMonthsCount,
     totalArchivesAvailable,
+    isFullHistoryLoaded,
+    snapshotMeta,
     syncState,
     syncError,
     startSync,
@@ -430,6 +432,24 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 ? ` · ${syncedMonthsCount}/${totalArchivesAvailable} monthly archives`
                 : ""}
             </div>
+            {snapshotMeta && username === "ssaabbbbii" && (
+              <div
+                className="rounded-lg border px-2.5 py-2 text-[11px] tabular-nums"
+                style={{
+                  backgroundColor: "var(--surface-2)",
+                  borderColor: "var(--border)",
+                  color: "var(--muted)",
+                }}
+              >
+                Saved snapshots ({snapshotMeta.source === "blob" ? "Cloud" : "Repo"}) · All{" "}
+                <strong className="text-[var(--text)]">{snapshotMeta.counts.all}</strong> · 90d{" "}
+                <strong className="text-[var(--text)]">{snapshotMeta.counts["90d"]}</strong> · 30d{" "}
+                <strong className="text-[var(--text)]">{snapshotMeta.counts["30d"]}</strong>
+                <div className="mt-0.5 opacity-80">
+                  Updated {new Date(snapshotMeta.updatedAt).toLocaleDateString()} — auto-replaces all 3 windows when new games are analyzed.
+                </div>
+              </div>
+            )}
           </form>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -441,9 +461,11 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             >
               <History className="w-3.5 h-3.5" />
               <span>
-                {totalArchivesAvailable > 0
-                  ? `Load Entire History (All ${totalArchivesAvailable} Months)`
-                  : "Load Entire History"}
+                {isFullHistoryLoaded && inputUser.trim().toLowerCase() === username
+                  ? "Check for New Games"
+                  : totalArchivesAvailable > 0
+                    ? `Load Entire History (All ${totalArchivesAvailable} Months)`
+                    : "Load Entire History"}
               </span>
             </button>
             <button
@@ -521,7 +543,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           </div>
 
           <p className="text-[11px]" style={{ color: "var(--muted)" }}>
-            All games and evaluations stay locally in your browser. Analysis runs via bundled Stockfish 19 WASM.
+            The default <span className="font-mono">@ssaabbbbii</span> archive loads from saved pre-analyzed snapshots so incognito reloads never rescan from scratch. Analysis runs via bundled Stockfish 19 WASM.
           </p>
         </div>
       </ModalDialog>

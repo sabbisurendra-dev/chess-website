@@ -59,6 +59,7 @@ import { EvalGraph } from "@/components/chess/EvalGraph";
 import { QuickSavePrepModal } from "@/components/chess/QuickSavePrepModal";
 import { useChessAi } from "@/components/ai/ChessAiProvider";
 import { useSyncAndScan } from "@/components/providers/SyncAndScanProvider";
+import { pickGames } from "@/lib/storage/pickGames";
 
 const PIECE_UNICODE: Record<string, string> = {
   q: "♛",
@@ -90,7 +91,7 @@ function GamesContent() {
   const paramUser = searchParams.get("user")?.trim().toLowerCase() || "";
 
   const { setContextState, registerJumpHandler, askAi } = useChessAi();
-  const { scanState, startScan, dataVersion } = useSyncAndScan();
+  const { scanState, startScan, dataVersion, memoryGames, persistGamesToSnapshot } = useSyncAndScan();
 
   const [tab, setTab] = useState<"library" | "tree" | "patterns" | "paste">(
     initialTab === "tree" || initialTab === "patterns" || initialTab === "paste" ? initialTab : "library"
@@ -159,10 +160,13 @@ function GamesContent() {
       }
       setUsername(u);
 
-      const [loadedGames, nodes] = await Promise.all([
-        db.games.where("username").equals(u).reverse().sortBy("endTime"),
-        db.nodes.toArray(),
+      const [dbGames, nodes] = await Promise.all([
+        db.games.where("username").equals(u).reverse().sortBy("endTime").catch(() => [] as StoredGame[]),
+        db.nodes.toArray().catch(() => [] as RepertoireNode[]),
       ]);
+
+      const loadedGames =
+        pickGames(dbGames, memoryGames, u);
 
       setNodesMap(new Map(nodes.map((n) => [n.normFen, n])));
       setGames(loadedGames);
@@ -192,7 +196,7 @@ function GamesContent() {
         return null;
       });
     },
-    [initialGameId, initialPly, paramUser]
+    [initialGameId, initialPly, paramUser, memoryGames]
   );
 
   useEffect(() => {
@@ -228,7 +232,9 @@ function GamesContent() {
     });
   }, [games, query, colorFilter, tcFilter, resultFilter, smartFilter]);
 
-  const activeAnalyzedPly: AnalyzedPly | undefined = selectedGame?.reviewMoves?.[currentPly - 1];
+  const activeAnalyzedPly: AnalyzedPly | undefined =
+    selectedGame?.reviewMoves?.[currentPly - 1] ??
+    selectedGame?.studyMistakes?.find((p) => p.ply === currentPly);
 
   // Current FEN & move list state for selected game (accounting for Retry, Show Best, or What-If sandbox)
   const boardSnapshot = useMemo(() => {
@@ -376,6 +382,7 @@ function GamesContent() {
       const updated: StoredGame = {
         ...selectedGame,
         analyzed: true,
+        openingScanned: true,
         reviewDepth: result.reviewDepth,
         whiteAccuracy: result.whiteAccuracy,
         blackAccuracy: result.blackAccuracy,
@@ -386,18 +393,22 @@ function GamesContent() {
         minUserEvalCp: result.minUserEvalCp,
         counts: result.counts,
         reviewMoves: result.plies,
+        studyMistakes: result.studyMistakes,
       };
 
-      await db.games.put(updated);
+      await db.games.put(updated).catch(() => {});
       if (result.extractedBlunders.length > 0) {
-        await db.personalBlunders.bulkPut(result.extractedBlunders);
+        await db.personalBlunders.bulkPut(result.extractedBlunders).catch(() => {});
+      }
+      if (username === "ssaabbbbii") {
+        void persistGamesToSnapshot([updated]);
       }
 
       setSelectedGame(updated);
       setGames((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
       setReportOpen(true);
       setToast(
-        `Review complete (Depth ${depth})! Accuracy: ${result.userAccuracy}% · Extracted ${result.extractedBlunders.length} puzzle(s) into Practice & Learn.`
+        `Review complete (Depth ${depth})! Accuracy: ${result.userAccuracy}% · Extracted ${result.extractedBlunders.length} -1.5+ study moment(s).`
       );
     } catch (err) {
       if ((err as Error).message !== "Analysis cancelled.") {
@@ -455,13 +466,17 @@ function GamesContent() {
   };
 
   const handleNextKeyMoment = () => {
-    if (!selectedGame?.reviewMoves) return;
+    const sourcePlies =
+      selectedGame?.reviewMoves && selectedGame.reviewMoves.length > 0
+        ? selectedGame.reviewMoves
+        : selectedGame?.studyMistakes || [];
+    if (sourcePlies.length === 0) return;
     const keySet = new Set<MoveClassification>(["brilliant", "great", "mistake", "miss", "blunder"]);
-    const next = selectedGame.reviewMoves.find((p) => p.ply > currentPly && keySet.has(p.classification));
+    const next = sourcePlies.find((p) => p.ply > currentPly && keySet.has(p.classification));
     if (next) {
       jumpToPly(next.ply);
     } else {
-      const first = selectedGame.reviewMoves.find((p) => keySet.has(p.classification));
+      const first = sourcePlies.find((p) => keySet.has(p.classification));
       if (first) jumpToPly(first.ply);
       else setToast("No major turning points flagged in this game.");
     }
@@ -566,20 +581,32 @@ function GamesContent() {
     };
   }, [retryMode, showBestStep, sandboxMoves.length, activeAnalyzedPly, boardSnapshot.destSquare]);
 
-  // Move counts for Report Card (both sides)
+  // Move counts for Report Card (both sides, falling back to studyMistakes/counts for compact snapshots)
   const reportCounts = useMemo(() => {
-    if (!selectedGame?.reviewMoves) return null;
+    if (!selectedGame) return null;
     const white: Record<MoveClassification, number> = {
       brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, inaccuracy: 0, mistake: 0, miss: 0, blunder: 0,
     };
     const black: Record<MoveClassification, number> = {
       brilliant: 0, great: 0, best: 0, excellent: 0, good: 0, book: 0, inaccuracy: 0, mistake: 0, miss: 0, blunder: 0,
     };
-    for (const p of selectedGame.reviewMoves) {
-      if (p.ply % 2 === 1) white[p.classification]++;
-      else black[p.classification]++;
+    if (selectedGame.reviewMoves && selectedGame.reviewMoves.length > 0) {
+      for (const p of selectedGame.reviewMoves) {
+        if (p.ply % 2 === 1) white[p.classification]++;
+        else black[p.classification]++;
+      }
+      return { white, black };
     }
-    return { white, black };
+    if (selectedGame.counts) {
+      const target = selectedGame.userColor === "white" ? white : black;
+      for (const [k, v] of Object.entries(selectedGame.counts)) {
+        if (k in target && typeof v === "number") {
+          target[k as MoveClassification] = v;
+        }
+      }
+      return { white, black };
+    }
+    return null;
   }, [selectedGame]);
 
   const handleLoadPastedPgn = async (e: React.FormEvent) => {
@@ -932,9 +959,11 @@ function GamesContent() {
                       <span>
                         {analyzingGame
                           ? `${analyzingDepthLabel}: ${analyzeProgress.done}/${analyzeProgress.total}`
-                          : selectedGame.analyzed
+                          : selectedGame.reviewMoves && selectedGame.reviewMoves.length > 0
                             ? "Re-Review (d14)"
-                            : "Review Game (Free)"}
+                            : selectedGame.analyzed
+                              ? "Full Move-by-Move Review (d14)"
+                              : "Review Game (Free)"}
                       </span>
                     </button>
                     {!analyzingGame ? (
@@ -1017,9 +1046,13 @@ function GamesContent() {
                                 key={cls}
                                 type="button"
                                 onClick={() => {
+                                  const pool =
+                                    selectedGame.reviewMoves && selectedGame.reviewMoves.length > 0
+                                      ? selectedGame.reviewMoves
+                                      : selectedGame.studyMistakes || [];
                                   const next =
-                                    selectedGame.reviewMoves?.find((p) => p.ply > currentPly && p.classification === cls) ||
-                                    selectedGame.reviewMoves?.find((p) => p.classification === cls);
+                                    pool.find((p) => p.ply > currentPly && p.classification === cls) ||
+                                    pool.find((p) => p.classification === cls);
                                   if (next) jumpToPly(next.ply);
                                 }}
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] cursor-pointer hover:opacity-90 ${meta.badgeClass}`}
@@ -1324,7 +1357,9 @@ function GamesContent() {
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-1 text-xs font-mono">
                     {selectedGame.movesSan.map((san, idx) => {
                       const plyNum = idx + 1;
-                      const analyzed = selectedGame.reviewMoves?.[idx];
+                      const analyzed =
+                        selectedGame.reviewMoves?.[idx] ??
+                        selectedGame.studyMistakes?.find((p) => p.ply === plyNum);
                       const active = currentPly === plyNum;
                       const cls = analyzed?.classification;
                       const showTag =

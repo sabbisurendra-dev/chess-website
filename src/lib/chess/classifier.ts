@@ -105,6 +105,68 @@ export const CLASSIFICATION_ORDER: MoveClassification[] = [
   "blunder",
 ];
 
+export const STUDY_DROP_THRESHOLD_CP = 150;
+export const EVAL_CLAMP_CP = 1000;
+
+export function clampEvalCp(cp: number, limit = EVAL_CLAMP_CP): number {
+  if (!Number.isFinite(cp)) return 0;
+  return Math.max(-limit, Math.min(limit, Math.round(cp)));
+}
+
+export function isForcedMateForColor(
+  color: "white" | "black",
+  mate: number | null | undefined,
+  evalCp: number
+): boolean {
+  if (mate != null && mate !== 0) {
+    return color === "white" ? mate > 0 : mate < 0;
+  }
+  const pov = color === "white" ? evalCp : -evalCp;
+  return pov >= 8500;
+}
+
+export function isGettingMatedForColor(
+  color: "white" | "black",
+  mate: number | null | undefined,
+  evalCp: number
+): boolean {
+  if (mate != null && mate !== 0) {
+    return color === "white" ? mate < 0 : mate > 0;
+  }
+  const pov = color === "white" ? evalCp : -evalCp;
+  return pov <= -8500;
+}
+
+/**
+ * Computes effective evaluation drop in centipawns clamped to [0, 1000] (±10.0 pawns max)
+ * so forced-mate sentinel values (-9950 / +9950) never render absurd swings like "-100.1".
+ */
+export function computeEffectiveCpLoss(params: {
+  moverColor: "white" | "black";
+  evalBeforeCp: number;
+  evalAfterCp: number;
+  mateBefore?: number | null;
+  mateAfter?: number | null;
+}): { cpLoss: number; walkedIntoMate: boolean; missedForcedMate: boolean } {
+  const { moverColor, evalBeforeCp, evalAfterCp, mateBefore, mateAfter } = params;
+  const beforePov = moverColor === "white" ? evalBeforeCp : -evalBeforeCp;
+  const afterPov = moverColor === "white" ? evalAfterCp : -evalAfterCp;
+
+  const missedForcedMate =
+    isForcedMateForColor(moverColor, mateBefore, evalBeforeCp) &&
+    !isForcedMateForColor(moverColor, mateAfter, evalAfterCp);
+
+  const walkedIntoMate =
+    isGettingMatedForColor(moverColor, mateAfter, evalAfterCp) &&
+    !isGettingMatedForColor(moverColor, mateBefore, evalBeforeCp);
+
+  const beforeClamped = clampEvalCp(beforePov, EVAL_CLAMP_CP);
+  const afterClamped = clampEvalCp(afterPov, EVAL_CLAMP_CP);
+  const cpLoss = Math.min(EVAL_CLAMP_CP, Math.max(0, Math.round(beforeClamped - afterClamped)));
+
+  return { cpLoss, walkedIntoMate, missedForcedMate };
+}
+
 /**
  * Converts centipawn evaluation (White POV) into expected win probability [0, 100].
  * Uses Lichess's empirical sigmoid curve.
@@ -130,6 +192,23 @@ export function formatEvalLabel(cp: number, mate?: number | null): string {
   }
   const sign = pawns > 0.05 ? "+" : "";
   return `${sign}${pawns.toFixed(1)}`;
+}
+
+export function formatEvalDropLabel(
+  cpLoss: number,
+  opts?: { walkedIntoMate?: boolean; missedForcedMate?: boolean }
+): string {
+  if (opts?.walkedIntoMate) return "Allowed Mate";
+  if (opts?.missedForcedMate) return "Missed Mate";
+  const safeCp = Math.max(0, Math.min(EVAL_CLAMP_CP, Math.round(cpLoss || 0)));
+  if (safeCp >= 900) return "-9.0+";
+  return `-${(safeCp / 100).toFixed(1)}`;
+}
+
+export function formatPeakEvalLabel(cp: number): string {
+  const safeCp = Math.max(0, Math.min(EVAL_CLAMP_CP, Math.round(cp || 0)));
+  if (safeCp >= 900) return "+9.0+";
+  return `+${(safeCp / 100).toFixed(1)}`;
 }
 
 export function classifyMove(params: {
@@ -166,7 +245,13 @@ export function classifyMove(params: {
   const beforePov = moverColor === "white" ? evalBeforeCp : -evalBeforeCp;
   const afterPov = moverColor === "white" ? evalAfterCp : -evalAfterCp;
 
-  const cpLoss = Math.max(0, beforePov - afterPov);
+  const { cpLoss, walkedIntoMate, missedForcedMate } = computeEffectiveCpLoss({
+    moverColor,
+    evalBeforeCp,
+    evalAfterCp,
+    mateBefore,
+    mateAfter,
+  });
   const winBefore = cpToWinProb(beforePov);
   const winAfter = cpToWinProb(afterPov);
   const winDrop = Math.max(0, winBefore - winAfter);
@@ -174,21 +259,6 @@ export function classifyMove(params: {
   if (inBook && ply <= 16) {
     return { cpLoss: 0, winDrop: 0, winBefore, winAfter, classification: "book" };
   }
-
-  const missedForcedMate =
-    mateBefore != null &&
-    ((moverColor === "white" && mateBefore > 0) || (moverColor === "black" && mateBefore < 0)) &&
-    (mateAfter == null ||
-      (moverColor === "white" && mateAfter <= 0) ||
-      (moverColor === "black" && mateAfter >= 0));
-
-  const walkedIntoMate =
-    mateAfter != null &&
-    ((moverColor === "white" && mateAfter < 0) || (moverColor === "black" && mateAfter > 0)) &&
-    !(
-      mateBefore != null &&
-      ((moverColor === "white" && mateBefore < 0) || (moverColor === "black" && mateBefore > 0))
-    );
 
   // Check if it matches engine best (or tiny diff)
   const isTopMove = playedUci === bestUci || (winDrop <= 0.8 && cpLoss <= 10);

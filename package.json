@@ -10,7 +10,8 @@
     "start": "next start",
     "postinstall": "node scripts/copy-stockfish.mjs",
     "typecheck": "tsc --noEmit",
-    "validate": "node scripts/validate-content.mjs"
+    "validate": "node scripts/validate-content.mjs",
+    "snapshot:ssaabbbbii": "node scripts/build-snapshot.mjs"
   },
   "repository": {
     "type": "git",
@@ -26,6 +27,7 @@
   "homepage": "https://github.com/sabbisurendra-dev/chess-website#readme",
   "dependencies": {
     "@google/genai": "^3.12.0",
+    "@vercel/blob": "^3.0.1",
     "chess.js": "^1.4.0",
     "chessground": "^9.2.1",
     "dexie": "^4.4.7",
